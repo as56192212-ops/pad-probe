@@ -65,15 +65,27 @@ static BOOL BVAL(id o, NSString *s) {
 }
 
 // ======== 合成触摸 ========
+static int gTouchFail = 0;
 static UITouch *makeTouch(UIView *v, CGPoint p) {
     UITouch *t = [[UITouch alloc] init];
     @try {
         [t setValue:v forKey:@"view"];
+        if (![t valueForKey:@"view"]) {
+            Ivar iv = class_getInstanceVariable([UITouch class], "_view");
+            if (iv) object_setIvar(t, iv, v);
+        }
         [t setValue:[NSValue valueWithCGPoint:p] forKey:@"locationInWindow"];
         [t setValue:[NSValue valueWithCGPoint:p] forKey:@"previousLocationInWindow"];
-        [t setValue:@(0) forKey:@"tapCount"];
+        [t setValue:@(1) forKey:@"tapCount"];
         [t setValue:@([NSDate date].timeIntervalSince1970) forKey:@"timestamp"];
-    } @catch (NSException *e) { PL(@"touch 构造异常: %@", e); }
+        if (![t valueForKey:@"view"]) {
+            if (gTouchFail++ < 2) PL(@"!! 无法给 UITouch 设置 view，合成触摸不可用");
+            return nil;
+        }
+    } @catch (NSException *e) {
+        if (gTouchFail++ < 2) PL(@"!! touch 构造异常: %@", e);
+        return nil;
+    }
     return t;
 }
 
@@ -120,10 +132,12 @@ static UITouch *gDodgeTouch = nil;
 static UITouch *gCamBtnTouch = nil;
 static CGPoint  gCamOffset = {0, 0};
 
-static void buttonSet(UITouch **slot, BOOL pressed, CGPoint pt, NSString *tag) {
+static void buttonSet(UITouch *__strong *slot, BOOL pressed, CGPoint pt, NSString *tag) {
     if (pressed && !*slot) {
-        *slot = makeTouch(gView, pt);
-        deliver(gView, @"touchesBegan:withEvent:", *slot);
+        UITouch *t = makeTouch(gView, pt);
+        if (!t) return;
+        *slot = t;
+        deliver(gView, @"touchesBegan:withEvent:", t);
         if (gLogCount++ < 60) PL(@"合成按下 %@ (%.0f,%.0f)", tag, pt.x, pt.y);
     } else if (!pressed && *slot) {
         moveTouch(*slot, pt);
@@ -169,7 +183,9 @@ static void tick(void) {
         if (mag > 0.18) {
             CGPoint target = CGPointMake(STICK_START.x + lx * STICK_R, STICK_START.y - ly * STICK_R);
             if (!gStickTouch) {
-                gStickTouch = makeTouch(gView, STICK_START);
+                UITouch *t0 = makeTouch(gView, STICK_START);
+                if (!t0) return;
+                gStickTouch = t0;
                 deliver(gView, @"touchesBegan:withEvent:", gStickTouch);
                 if (gLogCount++ < 60) PL(@"摇杆按下 (%.0f,%.0f)", STICK_START.x, STICK_START.y);
             }
@@ -187,7 +203,9 @@ static void tick(void) {
         if (fabs(rx) > 0.18 || fabs(ry) > 0.18) {
             if (!gCamTouch) {
                 gCamOffset = CGPointZero;
-                gCamTouch = makeTouch(gView, CAM_START);
+                UITouch *t1 = makeTouch(gView, CAM_START);
+                if (!t1) return;
+                gCamTouch = t1;
                 deliver(gView, @"touchesBegan:withEvent:", gCamTouch);
                 if (gLogCount++ < 60) PL(@"视角按下 (%.0f,%.0f)", CAM_START.x, CAM_START.y);
             }
