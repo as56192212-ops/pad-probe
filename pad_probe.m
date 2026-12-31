@@ -486,7 +486,7 @@ static uintptr_t gAddrMain = 0, gAddrSide = 0;
 static uint8_t gPrevMain[64], gPrevSide[64];
 static int gHavePrev = 0;
 static int gWatchTicks = 0;
-static dispatch_source_t gTimer = nil;   // 必须全局强引用，否则 ARC 会释放掉定时器
+static NSTimer *gTimer = nil;   // 用 NSTimer（runloop 持有），避免 dispatch_source 被 ARC 释放
 
 static uintptr_t findKey(const char *key) {
     size_t nl = strlen(key);
@@ -593,7 +593,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gCCDumpPath = [docs stringByAppendingPathComponent:@"cc_dump.bin"];
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v15 映射+计数观察(定时器修复)) ========");
+        PL(@"======== pad_probe 启动 (v15b 映射+计数观察(NSTimer)) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         dispatch_queue_t mq = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         double lats[4] = {12.0, 30.0, 60.0, 100.0};
@@ -602,14 +602,9 @@ __attribute__((constructor)) static void pad_probe_init(void) {
                 @try { locateKeys(); } @catch (NSException *e) { PL(@"定位异常: %@", e); }
             });
         }
-        gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mq);
-        dispatch_source_set_timer(gTimer,
-                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)),
-                                  (uint64_t)(1.0 * NSEC_PER_SEC), (uint64_t)(0.1 * NSEC_PER_SEC));
-        dispatch_source_set_event_handler(gTimer, ^{
+        gTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
             @try { watchTick(); } @catch (NSException *e) { PL(@"watch 异常: %@", e); }
-        });
-        dispatch_resume(gTimer);
+        }];
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try {
