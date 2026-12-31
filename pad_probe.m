@@ -1,9 +1,9 @@
-// pad_probe.m —— 手柄探针 dylib（v4）
-// v4 修复点：
-//  1) 用 objc_msgSend 正确读 float/BOOL（v3 用 performSelector 读标量导致异常）
-//  2) 手柄对象来自 GCControllerDidConnectNotification（iOS 27 上 +controllers 返回 0）
-//  3) hook GenericView 的 touchesBegan/Ended，记录游戏真实收到的触摸坐标
-// 日志：Documents/pad_probe.log
+// pad_probe.m —— 手柄映射 dylib（v5 第一版：左摇杆走位 + 右摇杆视角 + 按键映射）
+// 关键设计：
+//  * 不在构造函数里 dlopen（v3 教训：手柄已连接时会崩）
+//  * 手柄对象来自 GCControllerDidConnectNotification（iOS 27 上 +controllers 返回 0）
+//  * 用私有 API 构造 UITouch，直接调用 MainGLView 的 touchesBegan/Moved/Ended
+//  * 所有引擎调用都包 @try，日志写 Documents/pad_probe.log
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -12,146 +12,222 @@
 #import <dlfcn.h>
 
 static NSString *gLogPath = nil;
-static double gLastLog = 0;
-static id gCtrl = nil;          // 从通知里拿到的手柄对象
-static int gTouchLog = 0;       // 触摸日志条数上限
+static id gCtrl = nil;
+static UIView *gView = nil;         // 游戏视图（MainGLView）
+static int gLogCount = 0;
+
+// ======== 屏幕坐标（游戏内部 1024x768 坐标系，来自截图测量） ========
+static const CGPoint PT_MAIN   = {931, 661};   // 主按钮：跳/荡丝/攻击
+static const CGPoint PT_WEB    = {838, 531};   // 蛛丝（战斗）
+static const CGPoint PT_DODGE  = {755, 660};   // 闪避（战斗）
+static const CGPoint PT_CAM    = {914, 307};   // 拍照
+static const CGPoint STICK_START = {200, 600}; // 左摇杆按下起点
+static const CGFloat STICK_R  = 110;           // 摇杆最大拖动半径
+static const CGPoint CAM_START = {620, 430};   // 视角拖动起点（避开按钮）
+static const CGFloat CAM_K     = 220;          // 右摇杆灵敏度
 
 static void PL(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     NSString *line = [NSString stringWithFormat:@"[%.3f] %@\n", [NSDate date].timeIntervalSince1970, s];
-    NSLog(@"[padprobe] %@", s);
     if (!gLogPath) return;
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:gLogPath];
     if (!fh) {
         [line writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
     } else {
-        @try {
-            [fh seekToEndOfFile];
-            [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-            [fh closeFile];
-        } @catch (NSException *e) { }
+        @try { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+        @catch (NSException *e) { }
     }
 }
 
-static id CLS(NSString *name) { return (id)NSClassFromString(name); }
-
-// 对象返回值（对象返回用 performSelector 最稳，标量绝不能用它）
-static id MSG(id obj, NSString *selName) {
-    if (!obj) return nil;
-    SEL s = NSSelectorFromString(selName);
-    if (![obj respondsToSelector:s]) return nil;
+static id CLS(NSString *n) { return (id)NSClassFromString(n); }
+static id MSG(id o, NSString *s) {
+    if (!o) return nil;
+    SEL sel = NSSelectorFromString(s);
+    if (![o respondsToSelector:sel]) return nil;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-    return [obj performSelector:s];
+    return [o performSelector:sel];
 #pragma clang diagnostic pop
 }
-// float/double 返回值（必须用正确签名，不能用 performSelector）
-static double FVAL(id obj, NSString *selName) {
-    if (!obj) return 0.0;
-    SEL s = NSSelectorFromString(selName);
-    if (![obj respondsToSelector:s]) return 0.0;
-    return ((float (*)(id, SEL))objc_msgSend)(obj, s);
+static double FVAL(id o, NSString *s) {
+    if (!o) return 0;
+    SEL sel = NSSelectorFromString(s);
+    if (![o respondsToSelector:sel]) return 0;
+    return ((float (*)(id, SEL))objc_msgSend)(o, sel);
 }
-// BOOL 返回值
-static BOOL BVAL(id obj, NSString *selName) {
-    if (!obj) return NO;
-    SEL s = NSSelectorFromString(selName);
-    if (![obj respondsToSelector:s]) return NO;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(obj, s);
-}
-static NSString *STR(id obj, NSString *selName) {
-    id v = MSG(obj, selName);
-    return v ? [v description] : @"(nil)";
+static BOOL BVAL(id o, NSString *s) {
+    if (!o) return NO;
+    SEL sel = NSSelectorFromString(s);
+    if (![o respondsToSelector:sel]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(o, sel);
 }
 
-// ---------- GenericView 触摸 hook ----------
-static IMP gOrigBegan = NULL;
-static IMP gOrigEnded = NULL;
-
-static void myTouchesBegan(id self, SEL _cmd, NSSet *touches, UIEvent *event) {
+// ======== 合成触摸 ========
+static UITouch *makeTouch(UIView *v, CGPoint p) {
+    UITouch *t = [[UITouch alloc] init];
     @try {
-        if (gTouchLog < 20) {
-            gTouchLog++;
-            for (UITouch *t in touches) {
-                CGPoint p = [t locationInView:(UIView *)self];
-                PL(@"[touch] BEGAN at (%.1f, %.1f) class=%@", p.x, p.y, NSStringFromClass([self class]));
-            }
-        }
-    } @catch (NSException *e) { }
-    if (gOrigBegan) ((void (*)(id, SEL, NSSet *, UIEvent *))gOrigBegan)(self, _cmd, touches, event);
+        [t setValue:v forKey:@"view"];
+        [t setValue:[NSValue valueWithCGPoint:p] forKey:@"locationInWindow"];
+        [t setValue:[NSValue valueWithCGPoint:p] forKey:@"previousLocationInWindow"];
+        [t setValue:@(0) forKey:@"tapCount"];
+        [t setValue:@([NSDate date].timeIntervalSince1970) forKey:@"timestamp"];
+    } @catch (NSException *e) { PL(@"touch 构造异常: %@", e); }
+    return t;
 }
 
-static void myTouchesEnded(id self, SEL _cmd, NSSet *touches, UIEvent *event) {
+static void moveTouch(UITouch *t, CGPoint p) {
     @try {
-        if (gTouchLog < 20) {
-            gTouchLog++;
-            for (UITouch *t in touches) {
-                CGPoint p = [t locationInView:(UIView *)self];
-                PL(@"[touch] ENDED at (%.1f, %.1f)", p.x, p.y);
-            }
-        }
+        id prev = [t valueForKey:@"locationInWindow"];
+        if (prev) [t setValue:prev forKey:@"previousLocationInWindow"];
+        [t setValue:[NSValue valueWithCGPoint:p] forKey:@"locationInWindow"];
+        [t setValue:@([NSDate date].timeIntervalSince1970) forKey:@"timestamp"];
     } @catch (NSException *e) { }
-    if (gOrigEnded) ((void (*)(id, SEL, NSSet *, UIEvent *))gOrigEnded)(self, _cmd, touches, event);
 }
 
-static void installTouchHooks(void) {
-    Class c = NSClassFromString(@"GenericView");
-    if (!c) { PL(@"[hook] 没找到 GenericView 类"); return; }
-    Method m1 = class_getInstanceMethod(c, @selector(touchesBegan:withEvent:));
-    Method m2 = class_getInstanceMethod(c, @selector(touchesEnded:withEvent:));
-    if (m1) { gOrigBegan = method_setImplementation(m1, (IMP)myTouchesBegan); PL(@"[hook] touchesBegan 已挂"); }
-    if (m2) { gOrigEnded = method_setImplementation(m2, (IMP)myTouchesEnded); PL(@"[hook] touchesEnded 已挂"); }
+static UIEvent *makeEvent(NSSet *touches) {
+    @try {
+        Class evc = NSClassFromString(@"UIEvent");
+        if (!evc) return nil;
+        id e = ((id (*)(id, SEL))objc_msgSend)((id)evc, sel_registerName("alloc"));
+        SEL s1 = NSSelectorFromString(@"_initWithEvent:touches:");
+        if ([e respondsToSelector:s1])
+            return ((id (*)(id, SEL, id, id))objc_msgSend)(e, s1, nil, touches);
+        SEL s2 = NSSelectorFromString(@"init");
+        if ([e respondsToSelector:s2])
+            return ((id (*)(id, SEL))objc_msgSend)(e, s2);
+    } @catch (NSException *e) { }
+    return nil;
 }
 
-// ---------- 手柄轮询（从通知对象读值） ----------
-static void startPoll(void) {
-    [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *t) {
-        @try {
-            id c = gCtrl;
-            if (!c) {
-                id gcCls = CLS(@"GCController");
-                NSArray *cs = gcCls ? MSG(gcCls, @"controllers") : nil;
-                if (cs.count) c = cs.firstObject;
-            }
-            if (!c) {
-                double now = [NSDate date].timeIntervalSince1970;
-                if (now - gLastLog > 10.0) { gLastLog = now; PL(@"poll: 0 controllers"); }
-                return;
-            }
-            id p = MSG(c, @"extendedGamepad");
-            if (!p) { PL(@"controller 无 extendedGamepad"); return; }
+static void deliver(UIView *v, NSString *selName, UITouch *t) {
+    if (!v || !t) return;
+    @try {
+        NSSet *set = [NSSet setWithObject:t];
+        UIEvent *ev = makeEvent(set);
+        SEL s = NSSelectorFromString(selName);
+        ((void (*)(id, SEL, id, id))objc_msgSend)(v, s, set, ev);
+    } @catch (NSException *e) { PL(@"deliver %@ 异常: %@", selName, e); }
+}
 
-            id ls = MSG(p, @"leftThumbstick");
-            id rs = MSG(p, @"rightThumbstick");
-            double x  = FVAL(MSG(ls, @"xAxis"), @"value");
-            double y  = FVAL(MSG(ls, @"yAxis"), @"value");
-            double rx = FVAL(MSG(rs, @"xAxis"), @"value");
-            double ry = FVAL(MSG(rs, @"yAxis"), @"value");
+// ======== 虚拟触摸状态 ========
+static UITouch *gStickTouch = nil;
+static UITouch *gCamTouch = nil;
+static UITouch *gMainTouch = nil;
+static UITouch *gWebTouch = nil;
+static UITouch *gDodgeTouch = nil;
+static UITouch *gCamBtnTouch = nil;
+static CGPoint  gCamOffset = {0, 0};
 
-            BOOL a  = BVAL(MSG(p, @"buttonA"), @"isPressed");
-            BOOL b  = BVAL(MSG(p, @"buttonB"), @"isPressed");
-            BOOL xx = BVAL(MSG(p, @"buttonX"), @"isPressed");
-            BOOL yy = BVAL(MSG(p, @"buttonY"), @"isPressed");
-            BOOL l1 = BVAL(MSG(p, @"leftShoulder"), @"isPressed");
-            BOOL r1 = BVAL(MSG(p, @"rightShoulder"), @"isPressed");
-            double l2 = FVAL(MSG(p, @"leftTrigger"), @"value");
-            double r2 = FVAL(MSG(p, @"rightTrigger"), @"value");
-            BOOL menu = BVAL(MSG(p, @"buttonMenu"), @"isPressed");
+static void buttonSet(UITouch **slot, BOOL pressed, CGPoint pt, NSString *tag) {
+    if (pressed && !*slot) {
+        *slot = makeTouch(gView, pt);
+        deliver(gView, @"touchesBegan:withEvent:", *slot);
+        if (gLogCount++ < 60) PL(@"合成按下 %@ (%.0f,%.0f)", tag, pt.x, pt.y);
+    } else if (!pressed && *slot) {
+        moveTouch(*slot, pt);
+        deliver(gView, @"touchesEnded:withEvent:", *slot);
+        *slot = nil;
+        if (gLogCount++ < 60) PL(@"合成抬起 %@", tag);
+    }
+}
 
-            static double lx = 9, ly = 9, lrx = 9, lry = 9; static BOOL la = NO;
-            if (fabs(x - lx) + fabs(y - ly) + fabs(rx - lrx) + fabs(ry - lry) > 0.03 ||
-                a != la || b || xx || yy || l1 || r1 || l2 > 0.05 || r2 > 0.05 || menu) {
-                PL(@"pad L=(%.2f,%.2f) R=(%.2f,%.2f) A=%d B=%d X=%d Y=%d L1=%d R1=%d L2=%.2f R2=%.2f MENU=%d",
-                   x, y, rx, ry, (int)a, (int)b, (int)xx, (int)yy, (int)l1, (int)r1, l2, r2, (int)menu);
-                lx = x; ly = y; lrx = rx; lry = ry; la = a;
-            }
-        } @catch (NSException *e) {
-            static int n = 0;
-            if (n++ < 3) PL(@"poll 异常: %@", e);
+static UIView *findGameView(void) {
+    @try {
+        UIWindow *w = [UIApplication sharedApplication].windows.firstObject;
+        if (!w) return nil;
+        UIView *best = nil; CGFloat area = 0;
+        for (UIView *v in w.subviews) {
+            NSString *cn = NSStringFromClass([v class]);
+            CGFloat a = v.frame.size.width * v.frame.size.height;
+            if (([cn containsString:@"GLView"] || [cn containsString:@"View"]) && a > area) { area = a; best = v; }
         }
-    }];
+        return best;
+    } @catch (NSException *e) { return nil; }
+}
+
+// ======== 主循环 ========
+static void tick(void) {
+    @try {
+        if (!gView) gView = findGameView();
+        if (!gView) return;
+        id c = gCtrl;
+        if (!c) {
+            id gcCls = CLS(@"GCController");
+            NSArray *cs = gcCls ? MSG(gcCls, @"controllers") : nil;
+            if (cs.count) c = cs.firstObject;
+        }
+        if (!c) return;
+        id p = MSG(c, @"extendedGamepad");
+        if (!p) return;
+
+        // ---- 左摇杆：移动 ----
+        double lx = FVAL(MSG(MSG(p, @"leftThumbstick"), @"xAxis"), @"value");
+        double ly = FVAL(MSG(MSG(p, @"leftThumbstick"), @"yAxis"), @"value");
+        double mag = sqrt(lx * lx + ly * ly);
+        if (mag > 0.18) {
+            CGPoint target = CGPointMake(STICK_START.x + lx * STICK_R, STICK_START.y - ly * STICK_R);
+            if (!gStickTouch) {
+                gStickTouch = makeTouch(gView, STICK_START);
+                deliver(gView, @"touchesBegan:withEvent:", gStickTouch);
+                if (gLogCount++ < 60) PL(@"摇杆按下 (%.0f,%.0f)", STICK_START.x, STICK_START.y);
+            }
+            moveTouch(gStickTouch, target);
+            deliver(gView, @"touchesMoved:withEvent:", gStickTouch);
+        } else if (gStickTouch) {
+            deliver(gView, @"touchesEnded:withEvent:", gStickTouch);
+            gStickTouch = nil;
+            if (gLogCount++ < 60) PL(@"摇杆抬起");
+        }
+
+        // ---- 右摇杆：视角拖动 ----
+        double rx = FVAL(MSG(MSG(p, @"rightThumbstick"), @"xAxis"), @"value");
+        double ry = FVAL(MSG(MSG(p, @"rightThumbstick"), @"yAxis"), @"value");
+        if (fabs(rx) > 0.18 || fabs(ry) > 0.18) {
+            if (!gCamTouch) {
+                gCamOffset = CGPointZero;
+                gCamTouch = makeTouch(gView, CAM_START);
+                deliver(gView, @"touchesBegan:withEvent:", gCamTouch);
+                if (gLogCount++ < 60) PL(@"视角按下 (%.0f,%.0f)", CAM_START.x, CAM_START.y);
+            }
+            gCamOffset.x += rx * CAM_K * 0.06;
+            gCamOffset.y -= ry * CAM_K * 0.06;
+            gCamOffset.x = MAX(-170, MIN(170, gCamOffset.x));
+            gCamOffset.y = MAX(-170, MIN(170, gCamOffset.y));
+            CGPoint tp = CGPointMake(CAM_START.x + gCamOffset.x, CAM_START.y + gCamOffset.y);
+            moveTouch(gCamTouch, tp);
+            deliver(gView, @"touchesMoved:withEvent:", gCamTouch);
+            if (fabs(gCamOffset.x) > 160 || fabs(gCamOffset.y) > 160) {
+                deliver(gView, @"touchesEnded:withEvent:", gCamTouch);
+                gCamTouch = nil;
+            }
+        } else if (gCamTouch) {
+            deliver(gView, @"touchesEnded:withEvent:", gCamTouch);
+            gCamTouch = nil;
+            gCamOffset = CGPointZero;
+            if (gLogCount++ < 60) PL(@"视角抬起");
+        }
+
+        // ---- 按键 ----
+        BOOL a = BVAL(MSG(p, @"buttonA"), @"isPressed");
+        BOOL b = BVAL(MSG(p, @"buttonB"), @"isPressed");
+        BOOL x = BVAL(MSG(p, @"buttonX"), @"isPressed");
+        BOOL y = BVAL(MSG(p, @"buttonY"), @"isPressed");
+        BOOL l1 = BVAL(MSG(p, @"leftShoulder"), @"isPressed");
+        BOOL r1 = BVAL(MSG(p, @"rightShoulder"), @"isPressed");
+        BOOL l2 = FVAL(MSG(p, @"leftTrigger"), @"value") > 0.4;
+        BOOL r2 = FVAL(MSG(p, @"rightTrigger"), @"value") > 0.4;
+        BOOL menu = BVAL(MSG(p, @"buttonMenu"), @"isPressed");
+
+        buttonSet(&gMainTouch,  a || r2, PT_MAIN, @"主按钮(A/R2)");
+        buttonSet(&gDodgeTouch, b || l2, PT_DODGE, @"闪避(B/L2)");
+        buttonSet(&gWebTouch,   x || l1, PT_WEB,   @"蛛丝(X/L1)");
+        buttonSet(&gCamBtnTouch, y || menu, PT_CAM, @"拍照(Y/MENU)");
+    } @catch (NSException *e) {
+        static int n = 0;
+        if (n++ < 3) PL(@"tick 异常: %@", e);
+    }
 }
 
 __attribute__((constructor)) static void pad_probe_init(void) {
@@ -160,44 +236,35 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
             gLogPath = [docs stringByAppendingPathComponent:@"pad_probe.log"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v4) ========");
+        PL(@"======== pad_probe 启动 (v5 映射) ========");
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try {
-                PL(@"[step1] 准备加载 GameController");
-                id pre = CLS(@"GCController");
-                if (!pre) {
+                if (!CLS(@"GCController")) {
                     void *h = dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_NOW | RTLD_GLOBAL);
                     PL(@"[step2] dlopen %s", h ? "OK" : dlerror());
                 } else {
-                    PL(@"[step2] 框架已被 App 加载");
+                    PL(@"[step2] 框架已在");
                 }
                 id gcCls = CLS(@"GCController");
-                PL(@"[step3] GCController 类=%@", gcCls ? @"YES" : @"NO");
-
                 if (gcCls) {
                     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-                    [nc addObserverForName:@"GCControllerDidConnectNotification"
-                                    object:nil queue:[NSOperationQueue mainQueue]
-                                usingBlock:^(NSNotification *n) {
-                        @try {
-                            gCtrl = n.object;
-                            PL(@"手柄已连接 -> 已记住对象：vendor=%@", STR(gCtrl, @"vendorName"));
-                        } @catch (NSException *e) { }
+                    [nc addObserverForName:@"GCControllerDidConnectNotification" object:nil
+                                     queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+                        gCtrl = n.object;
+                        PL(@"手柄已连接: %@", MSG(gCtrl, @"vendorName"));
                     }];
-                    [nc addObserverForName:@"GCControllerDidDisconnectNotification"
-                                    object:nil queue:[NSOperationQueue mainQueue]
-                                usingBlock:^(NSNotification *n) {
+                    [nc addObserverForName:@"GCControllerDidDisconnectNotification" object:nil
+                                     queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
                         gCtrl = nil;
                         PL(@"手柄断开");
                     }];
                     NSArray *cs = MSG(gcCls, @"controllers");
-                    PL(@"[step4] +controllers 返回=%lu 条", (unsigned long)cs.count);
                     if (cs.count) gCtrl = cs.firstObject;
+                    PL(@"[step4] 手柄数=%lu", (unsigned long)cs.count);
                 }
-                installTouchHooks();
-                startPoll();
-                PL(@"[step5] 轮询已启动");
+                [NSTimer scheduledTimerWithTimeInterval:0.033 repeats:YES block:^(NSTimer *t) { tick(); }];
+                PL(@"[step5] 映射循环已启动（MainGLView=%d）", gView != nil);
             } @catch (NSException *e) {
                 PL(@"[stepX] 异常: %@", e);
             }
