@@ -1,4 +1,4 @@
-// pad_probe.m —— 手柄探针 dylib（第一阶段：只做诊断，不改游戏逻辑）
+// pad_probe.m —— 手柄探针 dylib（v2：运行时 dlopen GameController，避免符号缺失导致启动崩溃）
 // 目标：1) 确认 iOS 是否把「冰原狼2」识别为 GCController
 //      2) 打印游戏视图层级，找出真正的触摸入口类（GLView 之类）
 //      3) 打印这些类里所有 touch/pad 相关方法名
@@ -7,8 +7,8 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <GameController/GameController.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 
 static NSString *gLogPath = nil;
 static double gLastLog = 0;
@@ -32,6 +32,38 @@ static void PL(NSString *fmt, ...) {
     }
 }
 
+// ---------- 运行时反射小工具（不产生任何框架符号引用） ----------
+static id CLS(NSString *name) {
+    Class c = NSClassFromString(name);
+    return (id)c;
+}
+
+static id MSG(id obj, NSString *selName) {
+    if (!obj) return nil;
+    SEL s = NSSelectorFromString(selName);
+    if (![obj respondsToSelector:s]) return nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    return [obj performSelector:s];
+#pragma clang diagnostic pop
+}
+
+static double FLT(id obj, NSString *selName) {
+    id v = MSG(obj, selName);
+    return v ? [v doubleValue] : 0.0;
+}
+
+static BOOL BOL(id obj, NSString *selName) {
+    id v = MSG(obj, selName);
+    return v ? [v boolValue] : NO;
+}
+
+static NSString *STR(id obj, NSString *selName) {
+    id v = MSG(obj, selName);
+    return v ? [v description] : @"(nil)";
+}
+
+// ---------- 视图/方法 dump ----------
 static void dumpView(UIView *v, int depth) {
     NSString *pad = [@"" stringByPaddingToLength:(NSUInteger)(depth * 2) withString:@" " startingAtIndex:0];
     PL(@"%@%@ frame=%@ hidden=%d", pad, NSStringFromClass([v class]), NSStringFromCGRect(v.frame), (int)v.hidden);
@@ -72,33 +104,41 @@ static void dumpMethodsOnly(Class c) {
     free(ms);
 }
 
+// ---------- 手柄轮询（全部走运行时调用） ----------
 static void startPoll(void) {
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
-        NSArray *cs = [GCController controllers];
+        id gcCls = CLS(@"GCController");
+        if (!gcCls) return;
+        NSArray *cs = MSG(gcCls, @"controllers");
         if (cs.count == 0) {
             double now = [NSDate date].timeIntervalSince1970;
             if (now - gLastLog > 10.0) { gLastLog = now; PL(@"poll: 0 controllers"); }
             return;
         }
-        GCController *c = cs.firstObject;
-        GCExtendedGamepad *p = c.extendedGamepad;
+        id c = cs.firstObject;
+        id p = MSG(c, @"extendedGamepad");
         if (!p) { PL(@"controller has no extendedGamepad profile"); return; }
-        double x = p.leftThumbstick.xAxis.value;
-        double y = p.leftThumbstick.yAxis.value;
-        double rx = p.rightThumbstick.xAxis.value;
-        double ry = p.rightThumbstick.yAxis.value;
-        BOOL any = p.buttonA.isPressed || p.buttonB.isPressed || p.buttonX.isPressed || p.buttonY.isPressed ||
-                   p.leftShoulder.isPressed || p.rightShoulder.isPressed ||
-                   p.leftTrigger.isPressed || p.rightTrigger.isPressed ||
-                   p.buttonMenu.isPressed;
-        static double lx = 0, ly = 0; static BOOL la = NO;
-        if (fabs(x - lx) + fabs(y - ly) > 0.03 || any != la) {
+
+        double x  = FLT(MSG(MSG(p, @"leftThumbstick"), @"xAxis"), @"value");
+        double y  = FLT(MSG(MSG(p, @"leftThumbstick"), @"yAxis"), @"value");
+        double rx = FLT(MSG(MSG(p, @"rightThumbstick"), @"xAxis"), @"value");
+        double ry = FLT(MSG(MSG(p, @"rightThumbstick"), @"yAxis"), @"value");
+
+        BOOL a  = BOL(MSG(p, @"buttonA"), @"isPressed");
+        BOOL b  = BOL(MSG(p, @"buttonB"), @"isPressed");
+        BOOL xx = BOL(MSG(p, @"buttonX"), @"isPressed");
+        BOOL yy = BOL(MSG(p, @"buttonY"), @"isPressed");
+        BOOL l1 = BOL(MSG(p, @"leftShoulder"), @"isPressed");
+        BOOL r1 = BOL(MSG(p, @"rightShoulder"), @"isPressed");
+        double l2 = FLT(MSG(p, @"leftTrigger"), @"value");
+        double r2 = FLT(MSG(p, @"rightTrigger"), @"value");
+        BOOL any = a || b || xx || yy || l1 || r1 || l2 > 0.05 || r2 > 0.05;
+
+        static double lx = 0, ly = 0, lrx = 0, lry = 0; static BOOL la = NO;
+        if (fabs(x - lx) + fabs(y - ly) + fabs(rx - lrx) + fabs(ry - lry) > 0.03 || any != la) {
             PL(@"pad L=(%.2f,%.2f) R=(%.2f,%.2f) A=%d B=%d X=%d Y=%d L1=%d R1=%d L2=%.2f R2=%.2f",
-               x, y, rx, ry, (int)p.buttonA.isPressed, (int)p.buttonB.isPressed,
-               (int)p.buttonX.isPressed, (int)p.buttonY.isPressed,
-               (int)p.leftShoulder.isPressed, (int)p.rightShoulder.isPressed,
-               p.leftTrigger.value, p.rightTrigger.value);
-            lx = x; ly = y; la = any;
+               x, y, rx, ry, (int)a, (int)b, (int)xx, (int)yy, (int)l1, (int)r1, l2, r2);
+            lx = x; ly = y; lrx = rx; lry = ry; la = any;
         }
     }];
 }
@@ -107,28 +147,39 @@ __attribute__((constructor)) static void pad_probe_init(void) {
     @autoreleasepool {
         NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
         gLogPath = [docs stringByAppendingPathComponent:@"pad_probe.log"];
-        PL(@"======== pad_probe 启动 ========");
+        PL(@"======== pad_probe 启动 (v2) ========");
         PL(@"iOS=%@ model=%@", [[UIDevice currentDevice] systemVersion], [[UIDevice currentDevice] model]);
-        PL(@"GCController 可用=%@", NSClassFromString(@"GCController") ? @"YES" : @"NO");
+        PL(@"日志路径=%@", gLogPath);
 
-        [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification
-                                                          object:nil queue:[NSOperationQueue mainQueue]
-                                                      usingBlock:^(NSNotification *n) {
-            GCController *c = n.object;
-            PL(@"手柄已连接: vendor=%@ profile=%@ extended=%d",
-               c.vendorName, NSStringFromClass([c class]), c.extendedGamepad != nil);
-        }];
-        [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidDisconnectNotification
-                                                          object:nil queue:[NSOperationQueue mainQueue]
-                                                      usingBlock:^(NSNotification *n) {
-            PL(@"手柄断开: %@", n.object);
-        }];
+        // 运行时加载 GameController 框架（不用编译期符号）
+        void *h = dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_NOW | RTLD_GLOBAL);
+        if (h) PL(@"dlopen GameController: OK");
+        else PL(@"dlopen GameController: FAIL %s", dlerror());
+
+        id gcCls = CLS(@"GCController");
+        PL(@"GCController 类=%@", gcCls ? @"YES" : @"NO");
+
+        if (gcCls) {
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            [nc addObserverForName:@"GCControllerDidConnectNotification"
+                            object:nil queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification *n) {
+                id c = n.object;
+                PL(@"手柄已连接: vendor=%@ profile=%@", STR(c, @"vendorName"), MSG(c, @"extendedGamepad"));
+            }];
+            [nc addObserverForName:@"GCControllerDidDisconnectNotification"
+                            object:nil queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification *n) {
+                PL(@"手柄断开: %@", n.object);
+            }];
+        }
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            PL(@"当前已知手柄数=%lu", (unsigned long)[GCController controllers].count);
-            [GCController startWirelessControllerDiscoveryWithCompletionHandler:^{
-                PL(@"无线手柄搜索结束，手柄数=%lu", (unsigned long)[GCController controllers].count);
-            }];
+            id gc = CLS(@"GCController");
+            if (gc) {
+                NSArray *cs = MSG(gc, @"controllers");
+                PL(@"当前已知手柄数=%lu", (unsigned long)cs.count);
+            }
             startPoll();
         });
 
