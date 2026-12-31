@@ -557,8 +557,8 @@ static void collectHits(const uint8_t *buf, size_t got, uintptr_t base, const ch
     }
 }
 
-static int gProbeHits = 0;
-static char gLastMode = 'F';
+static int gSelfLog = 0, gSelfBid = 0, gSideU16 = 0, gMainU16 = 0;
+static uintptr_t gSideU16Addr = 0;
 
 static void scanKeys(int fullMode) {
     if (!gScanBuf) gScanBuf = (uint8_t *)malloc(kChunk);
@@ -566,15 +566,20 @@ static void scanKeys(int fullMode) {
     gScanRounds++;
     const char *kM = "mainMissionFinishedNum";
     const char *kS = "sideMissionFinishedNum";
-    const char *kP = "MainGLView";     // 自检锚点：这个类名一定在内存里
-    size_t nlM = strlen(kM), nlS = strlen(kS), nlP = strlen(kP);
+    const char *kL = "pad_probe.log";                 // 自检：我们自己的 NSString 一定在堆里
+    const char *kB = "AmazingSpiderMan2";             // 自检：bundle id
+    size_t nlM = strlen(kM), nlS = strlen(kS), nlL = strlen(kL), nlB = strlen(kB);
+    uint16_t u16S[48], u16M[48];
+    int nlS16 = 0, nlM16 = 0;
+    for (size_t i = 0; i < nlS; i++) { u16S[nlS16++] = (uint16_t)kS[i]; }
+    for (size_t i = 0; i < nlM; i++) { u16M[nlM16++] = (uint16_t)kM[i]; }
     vm_address_t addr = 0;
     size_t scanned = 0;
     int regions = 0, skipped = 0;
-    uintptr_t vaToEnd = 0, maxVA = 0;
-    gProbeHits = 0;
+    uintptr_t maxVA = 0;
+    gSelfLog = 0; gSelfBid = 0; gSideU16 = 0; gMainU16 = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    double budget = fullMode ? 8.0 : 4.0;
+    double budget = fullMode ? 8.0 : 3.0;
     while (scanned < (3500u << 20)) {
         if (CFAbsoluteTimeGetCurrent() - t0 > budget) break;
         vm_size_t size = 0;
@@ -583,14 +588,13 @@ static void scanKeys(int fullMode) {
         mach_port_t obj = MACH_PORT_NULL;
         kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
                                         (vm_region_info_t)&info, &count, &obj);
-        if (kr != KERN_SUCCESS) { vaToEnd = 1; break; }
+        if (kr != KERN_SUCCESS) break;
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
         vm_address_t base = addr; vm_size_t rsize = size; addr += size;
         maxVA = (uintptr_t)(base + rsize);
         regions++;
         if (!(info.protection & VM_PROT_READ) || rsize <= 4096) { skipped++; continue; }
         if (!fullMode && !(info.protection & VM_PROT_WRITE)) { skipped++; continue; }
-        if (fullMode && (info.protection & VM_PROT_EXECUTE) && !(info.protection & VM_PROT_WRITE)) { skipped++; continue; }
         size_t off = 0;
         while (off < rsize) {
             size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
@@ -600,23 +604,33 @@ static void scanKeys(int fullMode) {
             if (kr != KERN_SUCCESS || got64 == 0) { off += want; continue; }
             size_t got = (size_t)got64;
             scanned += got;
-            collectHits(gScanBuf, got, (uintptr_t)(base + off), kM, nlM, gHitMain, &gHitMainN);
-            collectHits(gScanBuf, got, (uintptr_t)(base + off), kS, nlS, gHitSide, &gHitSideN);
-            if (gProbeHits < 3) {
-                int pn = 0;
-                uintptr_t pa[4] = {0};
-                collectHits(gScanBuf, got, (uintptr_t)(base + off), kP, nlP, pa, &pn);
-                gProbeHits += pn;
+            uintptr_t rbase = (uintptr_t)(base + off);
+            collectHits(gScanBuf, got, rbase, kS, nlS, gHitSide, &gHitSideN);
+            collectHits(gScanBuf, got, rbase, kM, nlM, gHitMain, &gHitMainN);
+            if (gSideU16 == 0) {
+                const uint8_t *h = findBytesN(gScanBuf, got, (const uint8_t *)u16S, (size_t)nlS16 * 2);
+                if (h) { gSideU16++; gSideU16Addr = rbase + (uintptr_t)(h - gScanBuf); }
+            }
+            if (gMainU16 == 0) {
+                const uint8_t *h = findBytesN(gScanBuf, got, (const uint8_t *)u16M, (size_t)nlM16 * 2);
+                if (h) gMainU16++;
+            }
+            if (gSelfLog == 0) {
+                const uint8_t *h = findBytesN(gScanBuf, got, (const uint8_t *)kL, nlL);
+                if (h) gSelfLog++;
+            }
+            if (gSelfBid == 0) {
+                const uint8_t *h = findBytesN(gScanBuf, got, (const uint8_t *)kB, nlB);
+                if (h) gSelfBid++;
             }
             off += got;
-            if (gHitSideN >= 4 && gHitMainN >= 4) break;
+            if (gHitSideN >= 4 && gHitMainN >= 4 && gSideU16 && gSelfLog && gSelfBid) break;
         }
-        if (gHitSideN >= 4 && gHitMainN >= 4) break;
+        if (gHitSideN >= 4 && gHitMainN >= 4 && gSideU16 && gSelfLog && gSelfBid) break;
     }
-    gLastMode = fullMode ? 'F' : 'W';
-    PL(@"[w] 第%d轮[%c] 区段%d 跳%d 扫%dMB 顶VA=%p %s 自检=%d → main=%d side=%d",
-       gScanRounds, gLastMode, regions, skipped, (int)(scanned >> 20), (void *)maxVA,
-       vaToEnd ? "END" : "PART", gProbeHits, gHitMainN, gHitSideN);
+    PL(@"[w] 第%d轮[%c] 扫%dMB 顶VA=%p | 自检:log=%d bid=%d | 目标A:side=%d main=%d | 目标U16:side=%d main=%d",
+       gScanRounds, fullMode ? 'F' : 'W', (int)(scanned >> 20), (void *)maxVA,
+       gSelfLog, gSelfBid, gHitSideN, gHitMainN, gSideU16, gMainU16);
     if (gHitMainN || gHitSideN) {
         gHaveVal = 0;
         for (int i = 0; i < gHitMainN; i++) {
@@ -696,7 +710,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v18 映射+倍率(自检)) ========");
+        PL(@"======== pad_probe 启动 (v19 映射+倍率(双编码)) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
