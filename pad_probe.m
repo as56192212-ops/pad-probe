@@ -251,13 +251,126 @@ static void tick(void) {
     }
 }
 
+// ================= v7 附加：pak 解密探针（拦 CCCrypt 抓明文与密钥） =================
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach/mach.h>
+
+typedef uint32_t CCCryptorStatus;
+typedef CCCryptorStatus (*CCCryptFn)(unsigned int op, unsigned int alg, unsigned int options,
+                                     const void *key, size_t keyLength, const void *iv,
+                                     const void *dataIn, size_t dataInLength, void *dataOut,
+                                     size_t dataOutAvailable, size_t *dataOutMoved);
+
+static CCCryptFn gRealCCCrypt = NULL;
+static int gCCCount = 0;
+static size_t gDumpTotal = 0;
+static NSString *gCCLogPath = nil;
+static NSString *gCCDumpPath = nil;
+
+static NSString *hexstr(const void *p, size_t n) {
+    if (!p || n == 0) return @"-";
+    if (n > 32) n = 32;
+    const unsigned char *b = (const unsigned char *)p;
+    NSMutableString *s = [NSMutableString string];
+    for (size_t i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
+    return s;
+}
+
+static void appendFile(NSString *path, const void *buf, size_t len) {
+    if (!path || !buf || !len) return;
+    NSData *d = [NSData dataWithBytes:buf length:len];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (fh) {
+        @try { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; } @catch (NSException *e) { }
+    } else {
+        [d writeToFile:path atomically:NO];
+    }
+}
+
+static CCCryptorStatus my_CCCrypt(unsigned int op, unsigned int alg, unsigned int options,
+                                  const void *key, size_t keyLength, const void *iv,
+                                  const void *dataIn, size_t dataInLength, void *dataOut,
+                                  size_t dataOutAvailable, size_t *dataOutMoved) {
+    CCCryptorStatus st = 1;
+    if (gRealCCCrypt)
+        st = gRealCCCrypt(op, alg, options, key, keyLength, iv, dataIn, dataInLength,
+                          dataOut, dataOutAvailable, dataOutMoved);
+    @try {
+        if (gCCCount < 300) {
+            gCCCount++;
+            size_t moved = dataOutMoved ? *dataOutMoved : 0;
+            NSString *line = [NSString stringWithFormat:
+                @"===#%d op=%u alg=%u opt=%u keyLen=%zu key=%@ iv=%@ in=%zu out=%zu st=%d\n",
+                gCCCount, op, alg, options, keyLength, hexstr(key, keyLength), hexstr(iv, 16),
+                dataInLength, moved, (int)st];
+            const char *cs = [line UTF8String];
+            appendFile(gCCLogPath, cs, strlen(cs));
+            if (st == 0 && moved > 0 && gDumpTotal < (2u << 20)) {
+                size_t n = moved > (256u << 10) ? (256u << 10) : moved;
+                NSMutableData *blk = [NSMutableData dataWithBytes:"\n---CHUNK---\n" length:13];
+                [blk appendBytes:dataOut length:n];
+                [blk appendBytes:"\n" length:1];
+                appendFile(gCCDumpPath, [blk bytes], [blk length]);
+                gDumpTotal += n;
+            }
+        }
+    } @catch (NSException *e) { }
+    return st;
+}
+
+static void rebindCCCrypt(void) {
+    void *real = dlsym(RTLD_DEFAULT, "CCCrypt");
+    if (!real) {
+        void *h = dlopen("/usr/lib/libcommonCrypto.dylib", RTLD_NOW);
+        if (!h) h = dlopen("/usr/lib/system/libcommonCrypto.dylib", RTLD_NOW);
+        real = dlsym(RTLD_DEFAULT, "CCCrypt");
+    }
+    if (!real) { PL(@"!! 找不到 CCCrypt"); return; }
+    gRealCCCrypt = (CCCryptFn)real;
+    int patched = 0;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+        const char *iname = _dyld_get_image_name(i);
+        if (!iname || !strstr(iname, "AmazingSpiderMan2")) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        const struct mach_header_64 *h64 = (const struct mach_header_64 *)mh;
+        const uint8_t *p = (const uint8_t *)(h64 + 1);
+        for (uint32_t c = 0; c < h64->ncmds; c++) {
+            const struct load_command *lc = (const struct load_command *)p;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+                if (strncmp(sg->segname, "__DATA", 6) == 0 && sg->vmsize > 0) {
+                    uintptr_t start = (uintptr_t)(sg->vmaddr + (uint64_t)slide);
+                    vm_protect(mach_task_self(), start & ~(uintptr_t)0xFFF,
+                               (vm_size_t)(sg->vmsize + 0x2000), 0,
+                               VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                    uint8_t *q = (uint8_t *)start;
+                    for (uint64_t k = 0; k + 8 <= sg->vmsize; k += 8) {
+                        if (*(void **)(q + k) == real) {
+                            *(void **)(q + k) = (void *)&my_CCCrypt;
+                            patched++;
+                        }
+                    }
+                }
+            }
+            p += lc->cmdsize;
+        }
+    }
+    PL(@"[cc] CCCrypt 重绑完成，命中 %d 处", patched);
+}
+
 __attribute__((constructor)) static void pad_probe_init(void) {
     @autoreleasepool {
         @try {
             NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
             gLogPath = [docs stringByAppendingPathComponent:@"pad_probe.log"];
+            gCCLogPath = [docs stringByAppendingPathComponent:@"cc.log"];
+            gCCDumpPath = [docs stringByAppendingPathComponent:@"cc_dump.bin"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v5 映射) ========");
+        PL(@"======== pad_probe 启动 (v7 映射+解密探针) ========");
+        @try { rebindCCCrypt(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try {
