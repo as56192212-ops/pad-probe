@@ -486,6 +486,7 @@ static uintptr_t gAddrMain = 0, gAddrSide = 0;
 static uint8_t gPrevMain[64], gPrevSide[64];
 static int gHavePrev = 0;
 static int gWatchTicks = 0;
+static dispatch_source_t gTimer = nil;   // 必须全局强引用，否则 ARC 会释放掉定时器
 
 static uintptr_t findKey(const char *key) {
     size_t nl = strlen(key);
@@ -547,6 +548,19 @@ static void locateKeys(void) {
     if (!gAddrMain) gAddrMain = findKey("mainMissionFinishedNum");
     if (!gAddrSide) gAddrSide = findKey("sideMissionFinishedNum");
     PL(@"[w] 定位 main=%p side=%p", (void *)gAddrMain, (void *)gAddrSide);
+    if (gAddrMain || gAddrSide) {
+        uint8_t b[64];
+        if (gAddrMain) {
+            readAround(gAddrMain, b);
+            logBlob("main", gAddrMain, b);
+        }
+        if (gAddrSide) {
+            readAround(gAddrSide, b);
+            logBlob("side", gAddrSide, b);
+        }
+        gHavePrev = 0;
+        gWatchTicks = 0;
+    }
 }
 
 static void watchTick(void) {
@@ -579,7 +593,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gCCDumpPath = [docs stringByAppendingPathComponent:@"cc_dump.bin"];
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v14 映射+进度计数观察(修正定位)) ========");
+        PL(@"======== pad_probe 启动 (v15 映射+计数观察(定时器修复)) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         dispatch_queue_t mq = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         double lats[4] = {12.0, 30.0, 60.0, 100.0};
@@ -588,13 +602,14 @@ __attribute__((constructor)) static void pad_probe_init(void) {
                 @try { locateKeys(); } @catch (NSException *e) { PL(@"定位异常: %@", e); }
             });
         }
-        dispatch_source_t tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mq);
-        dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)),
+        gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mq);
+        dispatch_source_set_timer(gTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)),
                                   (uint64_t)(1.0 * NSEC_PER_SEC), (uint64_t)(0.1 * NSEC_PER_SEC));
-        dispatch_source_set_event_handler(tm, ^{
+        dispatch_source_set_event_handler(gTimer, ^{
             @try { watchTick(); } @catch (NSException *e) { PL(@"watch 异常: %@", e); }
         });
-        dispatch_resume(tm);
+        dispatch_resume(gTimer);
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try {
