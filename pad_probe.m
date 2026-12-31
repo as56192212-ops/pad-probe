@@ -557,20 +557,26 @@ static void collectHits(const uint8_t *buf, size_t got, uintptr_t base, const ch
     }
 }
 
-static void scanKeys(void) {
+static int gProbeHits = 0;
+static char gLastMode = 'F';
+
+static void scanKeys(int fullMode) {
     if (!gScanBuf) gScanBuf = (uint8_t *)malloc(kChunk);
     if (!gScanBuf) { PL(@"[w] malloc 失败"); return; }
     gScanRounds++;
     const char *kM = "mainMissionFinishedNum";
     const char *kS = "sideMissionFinishedNum";
-    size_t nlM = strlen(kM), nlS = strlen(kS);
+    const char *kP = "MainGLView";     // 自检锚点：这个类名一定在内存里
+    size_t nlM = strlen(kM), nlS = strlen(kS), nlP = strlen(kP);
     vm_address_t addr = 0;
     size_t scanned = 0;
-    int regions = 0, skippedRo = 0;
-    uintptr_t maxVA = 0, vaToEnd = 0;
+    int regions = 0, skipped = 0;
+    uintptr_t vaToEnd = 0, maxVA = 0;
+    gProbeHits = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    double budget = fullMode ? 8.0 : 4.0;
     while (scanned < (3500u << 20)) {
-        if (CFAbsoluteTimeGetCurrent() - t0 > 8.0) break;
+        if (CFAbsoluteTimeGetCurrent() - t0 > budget) break;
         vm_size_t size = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -580,10 +586,11 @@ static void scanKeys(void) {
         if (kr != KERN_SUCCESS) { vaToEnd = 1; break; }
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
         vm_address_t base = addr; vm_size_t rsize = size; addr += size;
-        regions++;
         maxVA = (uintptr_t)(base + rsize);
-        if (!(info.protection & VM_PROT_READ) || rsize <= 4096) continue;
-        if ((info.protection & VM_PROT_EXECUTE) && !(info.protection & VM_PROT_WRITE)) { skippedRo++; continue; }  // 跳过代码段
+        regions++;
+        if (!(info.protection & VM_PROT_READ) || rsize <= 4096) { skipped++; continue; }
+        if (!fullMode && !(info.protection & VM_PROT_WRITE)) { skipped++; continue; }
+        if (fullMode && (info.protection & VM_PROT_EXECUTE) && !(info.protection & VM_PROT_WRITE)) { skipped++; continue; }
         size_t off = 0;
         while (off < rsize) {
             size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
@@ -595,14 +602,21 @@ static void scanKeys(void) {
             scanned += got;
             collectHits(gScanBuf, got, (uintptr_t)(base + off), kM, nlM, gHitMain, &gHitMainN);
             collectHits(gScanBuf, got, (uintptr_t)(base + off), kS, nlS, gHitSide, &gHitSideN);
+            if (gProbeHits < 3) {
+                int pn = 0;
+                uintptr_t pa[4] = {0};
+                collectHits(gScanBuf, got, (uintptr_t)(base + off), kP, nlP, pa, &pn);
+                gProbeHits += pn;
+            }
             off += got;
             if (gHitSideN >= 4 && gHitMainN >= 4) break;
         }
         if (gHitSideN >= 4 && gHitMainN >= 4) break;
     }
-    PL(@"[w] 第%d轮 区段%d(跳只读%d) 扫%dMB 到VA%p%s → main=%d side=%d",
-       gScanRounds, regions, skippedRo, (int)(scanned >> 20), (void *)maxVA,
-       vaToEnd ? "(到头)" : "(未完)", gHitMainN, gHitSideN);
+    gLastMode = fullMode ? 'F' : 'W';
+    PL(@"[w] 第%d轮[%c] 区段%d 跳%d 扫%dMB 顶VA=%p %s 自检=%d → main=%d side=%d",
+       gScanRounds, gLastMode, regions, skipped, (int)(scanned >> 20), (void *)maxVA,
+       vaToEnd ? "END" : "PART", gProbeHits, gHitMainN, gHitSideN);
     if (gHitMainN || gHitSideN) {
         gHaveVal = 0;
         for (int i = 0; i < gHitMainN; i++) {
@@ -621,14 +635,14 @@ static void scanKeys(void) {
 static void locateTick(void) {
     if (gScanBusy) return;
     gScanBusy = 1;
-    @try { loadMult(); scanKeys(); } @catch (NSException *e) { PL(@"[w] 定位异常: %@", e); }
+    @try { loadMult(); scanKeys(gScanRounds % 5 == 4); } @catch (NSException *e) { PL(@"[w] 定位异常: %@", e); }
     gScanBusy = 0;
-    if (gHitSideN > 0 && gHitMainN > 0) {
+    if (gHitSideN > 0 || gHitMainN > 0) {
         [gLocTimer invalidate]; gLocTimer = nil;
         PL(@"[w] 定位完成，停止扫描");
-    } else if (gScanRounds >= 30) {
+    } else if (gScanRounds >= 200) {
         [gLocTimer invalidate]; gLocTimer = nil;
-        PL(@"[w] 定位放弃（30 轮）");
+        PL(@"[w] 定位放弃（200 轮）");
     }
 }
 
@@ -682,10 +696,10 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v17 映射+倍率(诊断)) ========");
+        PL(@"======== pad_probe 启动 (v18 映射+倍率(自检)) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
-        gLocTimer = [NSTimer scheduledTimerWithTimeInterval:6.0 repeats:YES block:^(NSTimer *t) {
+        gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
             dispatch_async(gScanQ, ^{ @try { locateTick(); } @catch (NSException *e) { PL(@"定位异常: %@", e); } });
         }];
         gTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
