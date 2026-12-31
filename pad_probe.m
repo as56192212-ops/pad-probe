@@ -495,6 +495,20 @@ static NSTimer *gTimer = nil, *gLocTimer = nil;
 static dispatch_queue_t gScanQ = nil;
 static NSString *gMultPath = nil;
 
+static void readAround(uintptr_t addr, uint8_t *out) {
+    uint64_t got = 0;
+    uintptr_t st = addr > 32 ? addr - 32 : addr;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (uint64_t)st, (uint64_t)64,
+                                             (uint64_t)(uintptr_t)out, &got);
+    if (kr != KERN_SUCCESS || got < 64) memset(out, 0, 64);
+}
+
+static void logHex(const char *tag, uintptr_t addr, const uint8_t *b) {
+    NSMutableString *ms = [NSMutableString string];
+    for (int i = 0; i < 48; i++) [ms appendFormat:@"%02x", b[i]];
+    PL(@"[h] %s @%p-32 %@", tag, (void *)addr, ms);
+}
+
 static int64_t readValAt(uintptr_t a) {
     int64_t v = 0; uint64_t got = 0;
     if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)(a + 24), 8,
