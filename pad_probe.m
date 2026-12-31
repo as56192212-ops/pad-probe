@@ -107,6 +107,7 @@ static void dumpMethodsOnly(Class c) {
 // ---------- 手柄轮询（全部走运行时调用） ----------
 static void startPoll(void) {
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+      @try {
         id gcCls = CLS(@"GCController");
         if (!gcCls) return;
         NSArray *cs = MSG(gcCls, @"controllers");
@@ -140,73 +141,94 @@ static void startPoll(void) {
                x, y, rx, ry, (int)a, (int)b, (int)xx, (int)yy, (int)l1, (int)r1, l2, r2);
             lx = x; ly = y; lrx = rx; lry = ry; la = any;
         }
+      } @catch (NSException *e) {
+        static int n = 0;
+        if (n++ < 3) PL(@"poll 异常: %@", e);
+      }
     }];
 }
 
 __attribute__((constructor)) static void pad_probe_init(void) {
     @autoreleasepool {
-        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        gLogPath = [docs stringByAppendingPathComponent:@"pad_probe.log"];
-        PL(@"======== pad_probe 启动 (v2) ========");
-        PL(@"iOS=%@ model=%@", [[UIDevice currentDevice] systemVersion], [[UIDevice currentDevice] model]);
-        PL(@"日志路径=%@", gLogPath);
+        @try {
+            NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+            gLogPath = [docs stringByAppendingPathComponent:@"pad_probe.log"];
+        } @catch (NSException *e) { }
+        PL(@"======== pad_probe 启动 (v3 延迟加载) ========");
+        PL(@"dylib 已加载，等待 App 启动完成再接触手柄框架");
+        @try {
+            PL(@"iOS=%@ model=%@", [[UIDevice currentDevice] systemVersion], [[UIDevice currentDevice] model]);
+        } @catch (NSException *e) { }
 
-        // 运行时加载 GameController 框架（不用编译期符号）
-        void *h = dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_NOW | RTLD_GLOBAL);
-        if (h) PL(@"dlopen GameController: OK");
-        else PL(@"dlopen GameController: FAIL %s", dlerror());
+        // 关键：不在构造函数里 dlopen，推迟到主线程启动 1.2 秒后
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            @try {
+                PL(@"[step1] 准备加载 GameController");
+                id pre = CLS(@"GCController");
+                if (pre) {
+                    PL(@"[step2] 框架已被 App 加载，跳过 dlopen");
+                } else {
+                    void *h = dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_NOW | RTLD_GLOBAL);
+                    if (h) PL(@"[step2] dlopen OK");
+                    else PL(@"[step2] dlopen FAIL %s", dlerror());
+                }
 
-        id gcCls = CLS(@"GCController");
-        PL(@"GCController 类=%@", gcCls ? @"YES" : @"NO");
+                id gcCls = CLS(@"GCController");
+                PL(@"[step3] GCController 类=%@", gcCls ? @"YES" : @"NO");
 
-        if (gcCls) {
-            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-            [nc addObserverForName:@"GCControllerDidConnectNotification"
-                            object:nil queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification *n) {
-                id c = n.object;
-                PL(@"手柄已连接: vendor=%@ profile=%@", STR(c, @"vendorName"), MSG(c, @"extendedGamepad"));
-            }];
-            [nc addObserverForName:@"GCControllerDidDisconnectNotification"
-                            object:nil queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification *n) {
-                PL(@"手柄断开: %@", n.object);
-            }];
-        }
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            id gc = CLS(@"GCController");
-            if (gc) {
-                NSArray *cs = MSG(gc, @"controllers");
-                PL(@"当前已知手柄数=%lu", (unsigned long)cs.count);
+                if (gcCls) {
+                    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+                    [nc addObserverForName:@"GCControllerDidConnectNotification"
+                                    object:nil queue:[NSOperationQueue mainQueue]
+                                usingBlock:^(NSNotification *n) {
+                        @try {
+                            id c = n.object;
+                            PL(@"手柄已连接: vendor=%@ profile=%@", STR(c, @"vendorName"), MSG(c, @"extendedGamepad"));
+                        } @catch (NSException *e) { PL(@"连接回调异常: %@", e); }
+                    }];
+                    [nc addObserverForName:@"GCControllerDidDisconnectNotification"
+                                    object:nil queue:[NSOperationQueue mainQueue]
+                                usingBlock:^(NSNotification *n) {
+                        PL(@"手柄断开");
+                    }];
+                    NSArray *cs = MSG(gcCls, @"controllers");
+                    PL(@"[step4] 当前已知手柄数=%lu", (unsigned long)cs.count);
+                }
+                startPoll();
+                PL(@"[step5] 轮询已启动");
+            } @catch (NSException *e) {
+                PL(@"[stepX] 异常: %@", e);
             }
-            startPoll();
         });
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            PL(@"======== 视图层级 ========");
-            UIWindow *key = nil;
-            for (UIWindow *w in [UIApplication sharedApplication].windows) if (w.isKeyWindow) { key = w; break; }
-            if (!key) key = [UIApplication sharedApplication].windows.firstObject;
-            if (!key) { PL(@"没有拿到 window"); return; }
-            dumpView(key, 0);
+            @try {
+                PL(@"======== 视图层级 ========");
+                UIWindow *key = nil;
+                for (UIWindow *w in [UIApplication sharedApplication].windows) if (w.isKeyWindow) { key = w; break; }
+                if (!key) key = [UIApplication sharedApplication].windows.firstObject;
+                if (!key) { PL(@"没有拿到 window"); return; }
+                dumpView(key, 0);
 
-            PL(@"======== 可疑类方法 ========");
-            NSMutableSet *classes = [NSMutableSet set];
-            __block void (^walk)(UIView *, int);
-            walk = ^(UIView *v, int d) {
-                [classes addObject:NSStringFromClass([v class])];
-                for (UIView *sub in v.subviews) walk(sub, d + 1);
-            };
-            walk(key, 0);
-            for (NSString *cn in classes) {
-                Class c = NSClassFromString(cn);
-                if (!c) continue;
-                NSString *low = cn.lowercaseString;
-                if ([low containsString:@"gl"] || [low containsString:@"view"] || [low containsString:@"render"])
-                    dumpMethods(c, @"");
+                PL(@"======== 可疑类方法 ========");
+                NSMutableSet *classes = [NSMutableSet set];
+                __block void (^walk)(UIView *, int);
+                walk = ^(UIView *v, int d) {
+                    [classes addObject:NSStringFromClass([v class])];
+                    for (UIView *sub in v.subviews) walk(sub, d + 1);
+                };
+                walk(key, 0);
+                for (NSString *cn in classes) {
+                    Class c = NSClassFromString(cn);
+                    if (!c) continue;
+                    NSString *low = cn.lowercaseString;
+                    if ([low containsString:@"gl"] || [low containsString:@"view"] || [low containsString:@"render"])
+                        dumpMethods(c, @"");
+                }
+                PL(@"======== 探针结束，日志在 Documents/pad_probe.log ========");
+            } @catch (NSException *e) {
+                PL(@"视图 dump 异常: %@", e);
             }
-            PL(@"======== 探针结束，日志在 Documents/pad_probe.log ========");
         });
     }
 }
