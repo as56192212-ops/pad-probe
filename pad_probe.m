@@ -255,8 +255,10 @@ static void tick(void) {
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
+#import <mach/vm_region.h>
 
 typedef uint32_t CCCryptorStatus;
+typedef struct _CCCryptor *CCCryptorRef;
 typedef CCCryptorStatus (*CCCryptFn)(unsigned int op, unsigned int alg, unsigned int options,
                                      const void *key, size_t keyLength, const void *iv,
                                      const void *dataIn, size_t dataInLength, void *dataOut,
@@ -319,15 +321,15 @@ static CCCryptorStatus my_CCCrypt(unsigned int op, unsigned int alg, unsigned in
     return st;
 }
 
-static void rebindCCCrypt(void) {
-    void *real = dlsym(RTLD_DEFAULT, "CCCrypt");
+static int rebindSymbol(const char *sym, void *repl, void **realOut) {
+    void *real = dlsym(RTLD_DEFAULT, sym);
     if (!real) {
         void *h = dlopen("/usr/lib/libcommonCrypto.dylib", RTLD_NOW);
-        if (!h) h = dlopen("/usr/lib/system/libcommonCrypto.dylib", RTLD_NOW);
-        real = dlsym(RTLD_DEFAULT, "CCCrypt");
+        if (!h) dlopen("/usr/lib/system/libcommonCrypto.dylib", RTLD_NOW);
+        real = dlsym(RTLD_DEFAULT, sym);
     }
-    if (!real) { PL(@"!! 找不到 CCCrypt"); return; }
-    gRealCCCrypt = (CCCryptFn)real;
+    if (!real || !repl) { PL(@"!! 找不到符号 %s", sym); return -1; }
+    *realOut = real;
     int patched = 0;
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const struct mach_header *mh = _dyld_get_image_header(i);
@@ -342,23 +344,165 @@ static void rebindCCCrypt(void) {
             if (lc->cmd == LC_SEGMENT_64) {
                 const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
                 if (strncmp(sg->segname, "__DATA", 6) == 0 && sg->vmsize > 0) {
-                    uintptr_t start = (uintptr_t)(sg->vmaddr + (uint64_t)slide);
-                    vm_protect(mach_task_self(), start & ~(uintptr_t)0xFFF,
+                    uintptr_t st0 = (uintptr_t)(sg->vmaddr + (uint64_t)slide);
+                    vm_protect(mach_task_self(), st0 & ~(uintptr_t)0xFFF,
                                (vm_size_t)(sg->vmsize + 0x2000), 0,
                                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-                    uint8_t *q = (uint8_t *)start;
+                    uint8_t *q = (uint8_t *)st0;
                     for (uint64_t k = 0; k + 8 <= sg->vmsize; k += 8) {
-                        if (*(void **)(q + k) == real) {
-                            *(void **)(q + k) = (void *)&my_CCCrypt;
-                            patched++;
-                        }
+                        if (*(void **)(q + k) == real) { *(void **)(q + k) = repl; patched++; }
                     }
                 }
             }
             p += lc->cmdsize;
         }
     }
-    PL(@"[cc] CCCrypt 重绑完成，命中 %d 处", patched);
+    return patched;
+}
+
+// ---- CCCryptor* 流式加解密拦截 ----
+static void *gRealUpdate = NULL;
+static void *gRealFinal = NULL;
+static void *gRealCreate = NULL;
+static int gCRCount = 0;
+
+static CCCryptorStatus my_CCCryptorCreate(unsigned int op, unsigned int alg, unsigned int options,
+                                          const void *key, size_t keyLength, const void *iv,
+                                          CCCryptorRef *cryptorRef) {
+    CCCryptorStatus st = 1;
+    if (gRealCreate)
+        st = ((CCCryptorStatus (*)(unsigned int, unsigned int, unsigned int, const void *, size_t,
+                                   const void *, CCCryptorRef *))gRealCreate)(op, alg, options, key,
+                                                                              keyLength, iv, cryptorRef);
+    @try {
+        if (gCRCount < 80) {
+            gCRCount++;
+            NSString *line = [NSString stringWithFormat:
+                @"===CR#%d op=%u alg=%u opt=%u keyLen=%zu key=%@ iv=%@ st=%d\n",
+                gCRCount, op, alg, options, keyLength, hexstr(key, keyLength), hexstr(iv, 16), (int)st];
+            const char *cs = [line UTF8String];
+            appendFile(gCCLogPath, cs, strlen(cs));
+        }
+    } @catch (NSException *e) { }
+    return st;
+}
+
+static CCCryptorStatus my_CCCryptorUpdate(CCCryptorRef ref, const void *dataIn, size_t dataInLength,
+                                          void *dataOut, size_t dataOutAvailable, size_t *dataOutMoved) {
+    CCCryptorStatus st = 1;
+    if (gRealUpdate)
+        st = ((CCCryptorStatus (*)(CCCryptorRef, const void *, size_t, void *, size_t, size_t *))gRealUpdate)(
+            ref, dataIn, dataInLength, dataOut, dataOutAvailable, dataOutMoved);
+    @try {
+        size_t moved = dataOutMoved ? *dataOutMoved : 0;
+        if (st == 0 && moved > 0 && gDumpTotal < (6u << 20) && gCCCount < 400) {
+            gCCCount++;
+            size_t n = moved > (128u << 10) ? (128u << 10) : moved;
+            NSMutableData *blk = [NSMutableData dataWithBytes:"\n---UPD---\n" length:11];
+            [blk appendBytes:dataOut length:n];
+            [blk appendBytes:"\n" length:1];
+            appendFile(gCCDumpPath, [blk bytes], [blk length]);
+            gDumpTotal += n;
+        }
+    } @catch (NSException *e) { }
+    return st;
+}
+
+static CCCryptorStatus my_CCCryptorFinal(CCCryptorRef ref, void *dataOut, size_t dataOutAvailable,
+                                         size_t *dataOutMoved) {
+    CCCryptorStatus st = 1;
+    if (gRealFinal)
+        st = ((CCCryptorStatus (*)(CCCryptorRef, void *, size_t, size_t *))gRealFinal)(
+            ref, dataOut, dataOutAvailable, dataOutMoved);
+    @try {
+        size_t moved = dataOutMoved ? *dataOutMoved : 0;
+        if (st == 0 && moved > 0 && gDumpTotal < (6u << 20)) {
+            NSMutableData *blk = [NSMutableData dataWithBytes:"\n---FIN---\n" length:11];
+            [blk appendBytes:dataOut length:(moved > 4096 ? 4096 : moved)];
+            [blk appendBytes:"\n" length:1];
+            appendFile(gCCDumpPath, [blk bytes], [blk length]);
+            gDumpTotal += moved;
+        }
+    } @catch (NSException *e) { }
+    return st;
+}
+
+static void installCryptoHooks(void) {
+    int a = rebindSymbol("CCCrypt", (void *)&my_CCCrypt, (void **)&gRealCCCrypt);
+    int b = rebindSymbol("CCCryptorCreate", (void *)&my_CCCryptorCreate, &gRealCreate);
+    int c = rebindSymbol("CCCryptorUpdate", (void *)&my_CCCryptorUpdate, &gRealUpdate);
+    int d = rebindSymbol("CCCryptorFinal", (void *)&my_CCCryptorFinal, &gRealFinal);
+    PL(@"[cc] 重绑 CCCrypt=%d Create=%d Update=%d Final=%d", a, b, c, d);
+}
+
+// ---- 内存扫描：找任务配置的 JSON 文本 ----
+static NSString *gMemDumpPath = nil;
+static int gMemScanDone = 0;
+static size_t gMemScanned = 0;
+
+static void memDumpHit(const char *what, const uint8_t *p, size_t len) {
+    NSMutableData *d = [NSMutableData dataWithBytes:"\n===MEMHIT " length:10];
+    [d appendBytes:what length:strlen(what)];
+    [d appendBytes:"===\n" length:4];
+    [d appendBytes:p length:len];
+    [d appendBytes:"\n" length:1];
+    appendFile(gMemDumpPath, [d bytes], [d length]);
+}
+
+static const uint8_t *findBytes(const uint8_t *p, size_t n, const char *nd, size_t nl) {
+    if (n < nl) return NULL;
+    const uint8_t *q = p;
+    size_t left = n - nl;
+    while (1) {
+        const uint8_t *m = (const uint8_t *)memchr(q, (unsigned char)nd[0], left + 1);
+        if (!m) return NULL;
+        if (memcmp(m, nd, nl) == 0) return m;
+        q = m + 1;
+        if ((size_t)(q - p) > left) return NULL;
+        left = n - nl - (size_t)(q - p);
+    }
+}
+
+static void memScan(void) {
+    static const char *needles[] = {"\"mainMissionFinishedNum\"", "\"sideMissionFinishedNum\"",
+                                    "mission_controlling", "\"otherMissionFinishedNum\""};
+    int nn = 4, total = 0;
+    vm_address_t addr = 0;
+    while (gMemScanned < (500u << 20)) {
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &count, &obj);
+        if (kr != KERN_SUCCESS) break;
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if ((info.protection & VM_PROT_WRITE) && size > 0) {
+            const uint8_t *p = (const uint8_t *)addr;
+            size_t n = size > (48u << 20) ? (48u << 20) : size;
+            gMemScanned += n;
+            for (int k = 0; k < nn; k++) {
+                const char *nd = needles[k];
+                size_t nl = strlen(nd);
+                size_t pos = 0;
+                while (pos < n) {
+                    const uint8_t *hit = findBytes(p + pos, n - pos, nd, nl);
+                    if (!hit) break;
+                    size_t off = (size_t)(hit - p);
+                    size_t s0 = off > 3000 ? off - 3000 : 0;
+                    size_t e0 = off + 3000; if (e0 > n) e0 = n;
+                    memDumpHit(nd, p + s0, e0 - s0);
+                    total++;
+                    pos = off + nl;
+                    if (total > 24) break;
+                }
+                if (total > 24) break;
+            }
+        }
+        addr += size;
+        if (size == 0) break;
+    }
+    PL(@"[mem] 扫描完成，命中 %d 段，共扫 %.1f MB", total, gMemScanned / 1048576.0);
 }
 
 __attribute__((constructor)) static void pad_probe_init(void) {
@@ -368,9 +512,16 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gLogPath = [docs stringByAppendingPathComponent:@"pad_probe.log"];
             gCCLogPath = [docs stringByAppendingPathComponent:@"cc.log"];
             gCCDumpPath = [docs stringByAppendingPathComponent:@"cc_dump.bin"];
+            gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v7 映射+解密探针) ========");
-        @try { rebindCCCrypt(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
+        PL(@"======== pad_probe 启动 (v8 映射+解密/内存探针) ========");
+        @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
+        for (int k = 1; k <= 3; k++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((15.0 * k) * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try { memScan(); } @catch (NSException *e) { PL(@"mem 扫描异常: %@", e); }
+            });
+        }
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try {
