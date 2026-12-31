@@ -256,7 +256,9 @@ static void tick(void) {
 #import <mach-o/loader.h>
 #import <mach/mach.h>
 #import <mach/vm_region.h>
-#import <mach/mach_vm.h>
+// iOS SDK 的 <mach/mach_vm.h> 会 #error，这里手工声明所需接口（libSystem 里有实体）
+extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task, uint64_t address, uint64_t size,
+                                            uint64_t data, uint64_t *outsize);
 
 typedef uint32_t CCCryptorStatus;
 typedef struct _CCCryptor *CCCryptorRef;
@@ -533,8 +535,10 @@ static void memScan(void) {
         while (off < rsize && gHitTotal < 6) {
             size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
             vm_size_t got = 0;
-            kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(base + off),
-                                        (mach_vm_size_t)want, (mach_vm_address_t)gScanBuf, &got);
+            uint64_t got64 = 0;
+            kr = mach_vm_read_overwrite(mach_task_self(), (uint64_t)(base + off),
+                                        (uint64_t)want, (uint64_t)(uintptr_t)gScanBuf, &got64);
+            got = (vm_size_t)got64;
             if (kr != KERN_SUCCESS || got == 0) { off += want; continue; }
             scanned += got;
             for (int k = 0; k < nn && gHitTotal < 6; k++) {
