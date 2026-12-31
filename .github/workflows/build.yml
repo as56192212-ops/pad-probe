@@ -1,0 +1,20 @@
+name: build-pad-probe
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O2 -fobjc-arc \
+            -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -install_name @executable_path/Frameworks/pad_probe.dylib \
+            -framework Foundation -framework UIKit -framework GameController \
+            -o pad_probe.dylib pad_probe.m
+          codesign --force --sign - pad_probe.dylib
+          ls -la pad_probe.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pad_probe
+          path: pad_probe.dylib
