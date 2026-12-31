@@ -480,44 +480,20 @@ static const uint8_t *findBytesN(const uint8_t *p, size_t n, const uint8_t *nd, 
     }
 }
 
-static int gHitTotal = 0;
-static int gScanRound = 0;
 static uint8_t *gScanBuf = NULL;
 static const size_t kChunk = (8u << 20);
-static int gDumpedKind[8];
+static uintptr_t gAddrMain = 0, gAddrSide = 0;
+static uint8_t gPrevMain[64], gPrevSide[64];
+static int gHavePrev = 0;
+static int gWatchTicks = 0;
 
-// 只在缓冲区副本里倒数据，绝不直接读进程内存（避免 SIGBUS/SIGSEGV 闪退）
-static void dumpFromBuf(const char *what, int kind, const uint8_t *buf, size_t bufLen,
-                        size_t hitOff) {
-    if (kind >= 0 && kind < 8) {
-        if (gDumpedKind[kind]) return;
-        gDumpedKind[kind] = 1;
-    }
-    size_t s0 = hitOff > (2u << 20) ? hitOff - (2u << 20) : 0;
-    size_t len = bufLen - s0;
-    if (len > (4u << 20)) len = (4u << 20);
-    memDumpHit(what, buf + s0, len);
-    PL(@"[mem] DUMP %s hitOff=%zu s0=%zu len=%zu", what, hitOff, s0, len);
-    gHitTotal++;
-}
-
-static void memScan(void) {
-    if (!gScanBuf) {
-        gScanBuf = (uint8_t *)malloc(kChunk);
-        if (!gScanBuf) { PL(@"[mem] malloc 失败，放弃扫描"); return; }
-    }
-    static const char *needles[] = {"mainMissionFinishedNum", "QuestConfig",
-                                    "mission_controlling_file.json", "MissionFinishedNum"};
-    static const uint8_t kPK[6] = {0x50, 0x4b, 0x03, 0x04, 0x14, 0x00};
-    int nn = 4, total = 0, regions = 0;
+static uintptr_t findKey(const char *key) {
+    size_t nl = strlen(key);
+    vm_address_t addr = 0;
     size_t scanned = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    vm_address_t addr = 0;
-    while (scanned < (1200u << 20) && gHitTotal < 6) {
-        if (CFAbsoluteTimeGetCurrent() - t0 > 5.0) {
-            PL(@"[mem] 时间预算用完，本轮已扫 %.1f MB", scanned / 1048576.0);
-            break;
-        }
+    while (scanned < (2500u << 20)) {
+        if (CFAbsoluteTimeGetCurrent() - t0 > 4.0) break;
         vm_size_t size = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -529,30 +505,68 @@ static void memScan(void) {
         vm_address_t base = addr;
         vm_size_t rsize = size;
         addr += size;
-        if (!(info.protection & VM_PROT_READ) || size <= 4096) continue;
-        regions++;
+        if (!(info.protection & VM_PROT_READ) || rsize <= 4096) continue;
         size_t off = 0;
-        while (off < rsize && gHitTotal < 6) {
+        while (off < rsize) {
             size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
-            vm_size_t got = 0;
             uint64_t got64 = 0;
-            kr = mach_vm_read_overwrite(mach_task_self(), (uint64_t)(base + off),
-                                        (uint64_t)want, (uint64_t)(uintptr_t)gScanBuf, &got64);
-            got = (vm_size_t)got64;
-            if (kr != KERN_SUCCESS || got == 0) { off += want; continue; }
+            kr = mach_vm_read_overwrite(mach_task_self(), (uint64_t)(base + off), (uint64_t)want,
+                                        (uint64_t)(uintptr_t)gScanBuf, &got64);
+            if (kr != KERN_SUCCESS || got64 == 0) { off += want; continue; }
+            size_t got = (size_t)got64;
             scanned += got;
-            for (int k = 0; k < nn && gHitTotal < 6; k++) {
-                const char *nd = needles[k];
-                const uint8_t *hit = findBytesN(gScanBuf, got, (const uint8_t *)nd, strlen(nd));
-                if (hit) { total++; dumpFromBuf(nd, k, gScanBuf, got, (size_t)(hit - gScanBuf)); }
+            const uint8_t *hit = findBytesN(gScanBuf, got, (const uint8_t *)key, nl);
+            if (hit) {
+                uintptr_t a = (uintptr_t)(base + off) + (uintptr_t)(hit - gScanBuf);
+                return a;
             }
-            const uint8_t *pk = findBytesN(gScanBuf, got, kPK, 6);
-            if (pk) { total++; dumpFromBuf("PK34_LOCAL", 6, gScanBuf, got, (size_t)(pk - gScanBuf)); }
             off += got;
         }
     }
-    PL(@"[mem] #%d 扫描完成：区域 %d 个 / %.1f MB，命中 %d 处（累计 %d）",
-       ++gScanRound, regions, scanned / 1048576.0, total, gHitTotal);
+    return 0;
+}
+
+static void readAround(uintptr_t addr, uint8_t *out) {
+    uint64_t got = 0;
+    uintptr_t s = addr > 32 ? addr - 32 : addr;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (uint64_t)s, (uint64_t)64,
+                                             (uint64_t)(uintptr_t)out, &got);
+    if (kr != KERN_SUCCESS || got < 64) memset(out, 0, 64);
+}
+
+static void logBlob(const char *tag, uintptr_t addr, const uint8_t *b) {
+    long long v[8];
+    for (int i = 0; i < 8; i++) memcpy(&v[i], b + i * 8, 8);
+    PL(@"[w] %s @%p v=%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld", tag, (void *)addr,
+       v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+}
+
+static void locateKeys(void) {
+    gAddrMain = findKey("mainMissionFinishedNum");
+    gAddrSide = findKey("sideMissionFinishedNum");
+    PL(@"[w] 定位 main=%p side=%p", (void *)gAddrMain, (void *)gAddrSide);
+    if (!gScanBuf) gScanBuf = (uint8_t *)malloc(kChunk);
+}
+
+static void watchTick(void) {
+    if (!gAddrMain && !gAddrSide) return;
+    uint8_t cur[64];
+    if (gAddrMain) {
+        readAround(gAddrMain, cur);
+        if (!gHavePrev || memcmp(cur, gPrevMain, 64) != 0) {
+            logBlob("main", gAddrMain > 32 ? gAddrMain - 32 : gAddrMain, cur);
+            memcpy(gPrevMain, cur, 64);
+        }
+    }
+    if (gAddrSide) {
+        readAround(gAddrSide, cur);
+        if (!gHavePrev || memcmp(cur, gPrevSide, 64) != 0) {
+            logBlob("side", gAddrSide > 32 ? gAddrSide - 32 : gAddrSide, cur);
+            memcpy(gPrevSide, cur, 64);
+        }
+    }
+    gHavePrev = 1;
+    gWatchTicks++;
 }
 
 __attribute__((constructor)) static void pad_probe_init(void) {
@@ -564,15 +578,19 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gCCDumpPath = [docs stringByAppendingPathComponent:@"cc_dump.bin"];
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v12 映射+进度结构定位) ========");
+        PL(@"======== pad_probe 启动 (v13 映射+进度计数观察) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
-        double ats[3] = {12.0, 45.0, 80.0};
-        dispatch_queue_t mq = dispatch_queue_create("pad.memscan", DISPATCH_QUEUE_SERIAL);
-        for (int k = 0; k < 3; k++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ats[k] * NSEC_PER_SEC)), mq, ^{
-                @try { memScan(); } @catch (NSException *e) { PL(@"mem 扫描异常: %@", e); }
-            });
-        }
+        dispatch_queue_t mq = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)), mq, ^{
+            @try { locateKeys(); } @catch (NSException *e) { PL(@"定位异常: %@", e); }
+        });
+        dispatch_source_t tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mq);
+        dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)),
+                                  (uint64_t)(1.0 * NSEC_PER_SEC), (uint64_t)(0.1 * NSEC_PER_SEC));
+        dispatch_source_set_event_handler(tm, ^{
+            @try { watchTick(); } @catch (NSException *e) { PL(@"watch 异常: %@", e); }
+        });
+        dispatch_resume(tm);
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try {
