@@ -463,12 +463,36 @@ static const uint8_t *findBytes(const uint8_t *p, size_t n, const char *nd, size
     }
 }
 
+static const uint8_t *findBytesN(const uint8_t *p, size_t n, const uint8_t *nd, size_t nl) {
+    if (n < nl) return NULL;
+    const uint8_t *q = p;
+    size_t left = n - nl;
+    while (1) {
+        const uint8_t *m = (const uint8_t *)memchr(q, nd[0], left + 1);
+        if (!m) return NULL;
+        if (memcmp(m, nd, nl) == 0) return m;
+        q = m + 1;
+        if ((size_t)(q - p) > left) return NULL;
+        left = n - nl - (size_t)(q - p);
+    }
+}
+
+// 原版 gamedata.pak 的文件尾 EOCD（22 字节，明文）：若内存里出现它，说明整包已解密在内存
+static const uint8_t kEOCD[22] = {0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x8c, 0x00, 0x8c,
+                                  0x00, 0x3f, 0x38, 0x00, 0x00, 0xad, 0xae, 0x01, 0x00, 0x00, 0x00};
+
+static int gHitTotal = 0;
+static int gScanRound = 0;
+static int gPkHits = 0;
+
 static void memScan(void) {
-    static const char *needles[] = {"\"mainMissionFinishedNum\"", "\"sideMissionFinishedNum\"",
-                                    "mission_controlling", "\"otherMissionFinishedNum\""};
-    int nn = 4, total = 0;
+    static const char *needles[] = {"mission_controlling_file.json", "Shards_list.csv",
+                                    "mainMissionFinishedNum", "sideMissionFinishedNum",
+                                    "otherMissionFinishedNum", "UnlockAllPercent"};
+    int nn = 6, total = 0, regions = 0;
+    size_t scanned = 0;
     vm_address_t addr = 0;
-    while (gMemScanned < (500u << 20)) {
+    while (scanned < (4000u << 20) && gHitTotal < 80) {
         vm_size_t size = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -477,32 +501,63 @@ static void memScan(void) {
                                         (vm_region_info_t)&info, &count, &obj);
         if (kr != KERN_SUCCESS) break;
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-        if ((info.protection & VM_PROT_WRITE) && size > 0) {
+        if ((info.protection & VM_PROT_READ) && size > 4096) {
             const uint8_t *p = (const uint8_t *)addr;
-            size_t n = size > (48u << 20) ? (48u << 20) : size;
-            gMemScanned += n;
-            for (int k = 0; k < nn; k++) {
+            size_t n = size > (256u << 20) ? (256u << 20) : size;
+            scanned += n;
+            regions++;
+            // 1) 已解密 pak 的 EOCD 尾巴：往前捞 160KB
+            if (n >= 22) {
+                const uint8_t *hit = findBytesN(p, n, kEOCD, 22);
+                if (hit) {
+                    size_t endo = (size_t)(hit - p) + 22;
+                    size_t s0 = endo > (160u << 10) ? endo - (160u << 10) : 0;
+                    memDumpHit("EOCD_TAIL", p + s0, endo - s0);
+                    PL(@"[mem] EOCD 命中 @%p region=%u s0=%zu", hit, (unsigned)size, s0);
+                    total++;
+                    gHitTotal++;
+                }
+            }
+            // 1b) ZIP 局部文件头 PK\x03\x04\x14 —— 解密后的条目数据起点
+            if (gPkHits < 4 && n >= 6) {
+                static const uint8_t kPK[6] = {0x50, 0x4b, 0x03, 0x04, 0x14, 0x00};
+                size_t pos = 0;
+                while (pos < n) {
+                    const uint8_t *hit = findBytesN(p + pos, n - pos, kPK, 6);
+                    if (!hit) break;
+                    size_t off = (size_t)(hit - p);
+                    size_t e0 = off + 12288; if (e0 > n) e0 = n;
+                    memDumpHit("PK34_LOCAL", p + off, e0 - off);
+                    PL(@"[mem] PK34 命中 @%p +%zu", hit, off);
+                    gPkHits++; total++; gHitTotal++;
+                    pos = off + 6;
+                    if (gPkHits >= 4) break;
+                }
+            }
+            // 2) 明文文件名 / JSON 键
+            for (int k = 0; k < nn && gHitTotal < 60; k++) {
                 const char *nd = needles[k];
                 size_t nl = strlen(nd);
                 size_t pos = 0;
                 while (pos < n) {
-                    const uint8_t *hit = findBytes(p + pos, n - pos, nd, nl);
+                    const uint8_t *hit = findBytesN(p + pos, n - pos, (const uint8_t *)nd, nl);
                     if (!hit) break;
                     size_t off = (size_t)(hit - p);
-                    size_t s0 = off > 3000 ? off - 3000 : 0;
-                    size_t e0 = off + 3000; if (e0 > n) e0 = n;
+                    size_t s0 = off > 2000 ? off - 2000 : 0;
+                    size_t e0 = off + 9000; if (e0 > n) e0 = n;
                     memDumpHit(nd, p + s0, e0 - s0);
+                    PL(@"[mem] %s 命中 @%p +%zu", nd, hit, off);
                     total++;
+                    gHitTotal++;
                     pos = off + nl;
-                    if (total > 24) break;
                 }
-                if (total > 24) break;
             }
         }
         addr += size;
         if (size == 0) break;
     }
-    PL(@"[mem] 扫描完成，命中 %d 段，共扫 %.1f MB", total, gMemScanned / 1048576.0);
+    PL(@"[mem] #%d 扫描完成：区域 %d 个 / %.1f MB，命中 %d 段（累计 %d）",
+       ++gScanRound, regions, scanned / 1048576.0, total, gHitTotal);
 }
 
 __attribute__((constructor)) static void pad_probe_init(void) {
@@ -514,10 +569,11 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gCCDumpPath = [docs stringByAppendingPathComponent:@"cc_dump.bin"];
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v8 映射+解密/内存探针) ========");
+        PL(@"======== pad_probe 启动 (v9 映射+解密/内存锚点探针) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
-        for (int k = 1; k <= 3; k++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((15.0 * k) * NSEC_PER_SEC)),
+        double ats[5] = {2.5, 5.0, 12.0, 30.0, 60.0};
+        for (int k = 0; k < 5; k++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ats[k] * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 @try { memScan(); } @catch (NSException *e) { PL(@"mem 扫描异常: %@", e); }
             });
