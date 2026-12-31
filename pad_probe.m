@@ -1,4 +1,4 @@
-// pad_probe.m —— 手柄映射 dylib（v5 第一版：左摇杆走位 + 右摇杆视角 + 按键映射）
+// pad_probe.m —— 手柄映射 dylib（v6：左摇杆走位 + 右摇杆视角 + 5 个 HUD 按钮）
 // 关键设计：
 //  * 不在构造函数里 dlopen（v3 教训：手柄已连接时会崩）
 //  * 手柄对象来自 GCControllerDidConnectNotification（iOS 27 上 +controllers 返回 0）
@@ -18,8 +18,9 @@ static int gLogCount = 0;
 
 // ======== 屏幕坐标（游戏内部 1024x768 坐标系，来自截图测量） ========
 static const CGPoint PT_MAIN   = {931, 661};   // 主按钮：跳/荡丝/攻击
-static const CGPoint PT_WEB    = {838, 531};   // 蛛丝（战斗）
+static const CGPoint PT_WEB    = {838, 531};   // 战斗蛛丝（战斗状态，白蜘蛛网）
 static const CGPoint PT_DODGE  = {755, 660};   // 闪避（战斗）
+static const CGPoint PT_FIGHT  = {689, 657};   // 触发战斗（非战斗状态，大号蓝网）
 static const CGPoint PT_CAM    = {914, 307};   // 拍照
 static const CGPoint STICK_START = {200, 600}; // 左摇杆按下起点
 static const CGFloat STICK_R  = 110;           // 摇杆最大拖动半径
@@ -129,6 +130,7 @@ static UITouch *gCamTouch = nil;
 static UITouch *gMainTouch = nil;
 static UITouch *gWebTouch = nil;
 static UITouch *gDodgeTouch = nil;
+static UITouch *gFightTouch = nil;
 static UITouch *gCamBtnTouch = nil;
 static CGPoint  gCamOffset = {0, 0};
 
@@ -238,10 +240,11 @@ static void tick(void) {
         BOOL r2 = FVAL(MSG(p, @"rightTrigger"), @"value") > 0.4;
         BOOL menu = BVAL(MSG(p, @"buttonMenu"), @"isPressed");
 
-        buttonSet(&gMainTouch,  a || r2, PT_MAIN, @"主按钮(A/R2)");
-        buttonSet(&gDodgeTouch, b || l2, PT_DODGE, @"闪避(B/L2)");
-        buttonSet(&gWebTouch,   x || l1, PT_WEB,   @"蛛丝(X/L1)");
-        buttonSet(&gCamBtnTouch, y || menu, PT_CAM, @"拍照(Y/MENU)");
+        buttonSet(&gMainTouch,  a || r2, PT_MAIN, @"主按钮(A/RT)");
+        buttonSet(&gDodgeTouch, b || l2, PT_DODGE, @"闪避(B/LT)");
+        buttonSet(&gWebTouch,   x,      PT_WEB,   @"战斗蛛丝(X)");
+        buttonSet(&gFightTouch, l1 || r1, PT_FIGHT, @"触发战斗(LB/RB)");
+        buttonSet(&gCamBtnTouch, y || menu, PT_CAM, @"拍照(Y/START)");
     } @catch (NSException *e) {
         static int n = 0;
         if (n++ < 3) PL(@"tick 异常: %@", e);
