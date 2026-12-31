@@ -552,19 +552,24 @@ static void scanKeys(void) {
     size_t nlM = strlen(kM), nlS = strlen(kS);
     vm_address_t addr = 0;
     size_t scanned = 0;
+    int regions = 0, skippedRo = 0;
+    uintptr_t maxVA = 0, vaToEnd = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     while (scanned < (3500u << 20)) {
-        if (CFAbsoluteTimeGetCurrent() - t0 > 7.0) break;
+        if (CFAbsoluteTimeGetCurrent() - t0 > 8.0) break;
         vm_size_t size = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t obj = MACH_PORT_NULL;
         kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
                                         (vm_region_info_t)&info, &count, &obj);
-        if (kr != KERN_SUCCESS) break;
+        if (kr != KERN_SUCCESS) { vaToEnd = 1; break; }
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
         vm_address_t base = addr; vm_size_t rsize = size; addr += size;
+        regions++;
+        maxVA = (uintptr_t)(base + rsize);
         if (!(info.protection & VM_PROT_READ) || rsize <= 4096) continue;
+        if ((info.protection & VM_PROT_EXECUTE) && !(info.protection & VM_PROT_WRITE)) { skippedRo++; continue; }  // 跳过代码段
         size_t off = 0;
         while (off < rsize) {
             size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
@@ -577,13 +582,25 @@ static void scanKeys(void) {
             collectHits(gScanBuf, got, (uintptr_t)(base + off), kM, nlM, gHitMain, &gHitMainN);
             collectHits(gScanBuf, got, (uintptr_t)(base + off), kS, nlS, gHitSide, &gHitSideN);
             off += got;
+            if (gHitSideN >= 4 && gHitMainN >= 4) break;
         }
+        if (gHitSideN >= 4 && gHitMainN >= 4) break;
     }
-    PL(@"[w] 第%d轮 定位 main=%d 处 side=%d 处", gScanRounds, gHitMainN, gHitSideN);
+    PL(@"[w] 第%d轮 区段%d(跳只读%d) 扫%dMB 到VA%p%s → main=%d side=%d",
+       gScanRounds, regions, skippedRo, (int)(scanned >> 20), (void *)maxVA,
+       vaToEnd ? "(到头)" : "(未完)", gHitMainN, gHitSideN);
     if (gHitMainN || gHitSideN) {
         gHaveVal = 0;
-        for (int i = 0; i < gHitMainN; i++) PL(@"[w] main[%d] @%p = %lld", i, (void *)gHitMain[i], readValAt(gHitMain[i]));
-        for (int i = 0; i < gHitSideN; i++) PL(@"[w] side[%d] @%p = %lld", i, (void *)gHitSide[i], readValAt(gHitSide[i]));
+        for (int i = 0; i < gHitMainN; i++) {
+            uint8_t b[64]; readAround(gHitMain[i], b);
+            PL(@"[w] main[%d] @%p = %lld", i, (void *)gHitMain[i], readValAt(gHitMain[i]));
+            logHex("main", gHitMain[i], b);
+        }
+        for (int i = 0; i < gHitSideN; i++) {
+            uint8_t b[64]; readAround(gHitSide[i], b);
+            PL(@"[w] side[%d] @%p = %lld", i, (void *)gHitSide[i], readValAt(gHitSide[i]));
+            logHex("side", gHitSide[i], b);
+        }
     }
 }
 
@@ -651,7 +668,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v16 映射+倍率) ========");
+        PL(@"======== pad_probe 启动 (v17 映射+倍率(诊断)) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:6.0 repeats:YES block:^(NSTimer *t) {
