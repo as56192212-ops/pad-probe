@@ -2,19 +2,34 @@ name: build-pad-probe
 on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-13
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O2 -fobjc-arc \
-            -isysroot "$SDK" -miphoneos-version-min=13.0 \
-            -install_name @executable_path/Frameworks/pad_probe.dylib \
-            -framework Foundation -framework UIKit -framework GameController \
-            -o pad_probe.dylib pad_probe.m
-          codesign --force --sign - pad_probe.dylib
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld unzip
+      - name: Get iOS SDK
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks sdks
+          cd sdks && git sparse-checkout set iPhoneOS14.5.sdk && cd ..
+          echo "SDK=$PWD/sdks/iPhoneOS14.5.sdk" >> $GITHUB_ENV
+      - name: Build dylib
+        run: |
+          set +e
+          B="-target arm64-apple-ios13.0 -isysroot $SDK -fobjc-arc -O2 -dynamiclib -fuse-ld=lld -install_name @executable_path/Frameworks/pad_probe.dylib -o pad_probe.dylib pad_probe.m"
+          clang $B -nostdlib -Wl,-undefined,dynamic_lookup > build.log 2>&1
+          if [ ! -f pad_probe.dylib ]; then clang $B -Wl,-undefined,dynamic_lookup > build.log 2>&1; fi
+          rc=$?
+          cat build.log
+          if [ ! -f pad_probe.dylib ]; then
+            echo "::error::CLANG_FAIL $(grep -i -m 6 -e error -e not\ found build.log | tr '\n' '|' | cut -c1-1200)"
+            exit 1
+          fi
+          file pad_probe.dylib
           ls -la pad_probe.dylib
-      - uses: actions/upload-artifact@v4
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
         with:
           name: pad_probe
           path: pad_probe.dylib
