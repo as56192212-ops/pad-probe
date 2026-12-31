@@ -492,8 +492,8 @@ static uintptr_t findKey(const char *key) {
     vm_address_t addr = 0;
     size_t scanned = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    while (scanned < (2500u << 20)) {
-        if (CFAbsoluteTimeGetCurrent() - t0 > 4.0) break;
+    while (scanned < (3500u << 20)) {
+        if (CFAbsoluteTimeGetCurrent() - t0 > 6.0) break;
         vm_size_t size = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -542,10 +542,11 @@ static void logBlob(const char *tag, uintptr_t addr, const uint8_t *b) {
 }
 
 static void locateKeys(void) {
-    gAddrMain = findKey("mainMissionFinishedNum");
-    gAddrSide = findKey("sideMissionFinishedNum");
-    PL(@"[w] 定位 main=%p side=%p", (void *)gAddrMain, (void *)gAddrSide);
     if (!gScanBuf) gScanBuf = (uint8_t *)malloc(kChunk);
+    if (!gScanBuf) { PL(@"[w] malloc 失败"); return; }
+    if (!gAddrMain) gAddrMain = findKey("mainMissionFinishedNum");
+    if (!gAddrSide) gAddrSide = findKey("sideMissionFinishedNum");
+    PL(@"[w] 定位 main=%p side=%p", (void *)gAddrMain, (void *)gAddrSide);
 }
 
 static void watchTick(void) {
@@ -578,12 +579,15 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gCCDumpPath = [docs stringByAppendingPathComponent:@"cc_dump.bin"];
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v13 映射+进度计数观察) ========");
+        PL(@"======== pad_probe 启动 (v14 映射+进度计数观察(修正定位)) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         dispatch_queue_t mq = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)), mq, ^{
-            @try { locateKeys(); } @catch (NSException *e) { PL(@"定位异常: %@", e); }
-        });
+        double lats[4] = {12.0, 30.0, 60.0, 100.0};
+        for (int k = 0; k < 4; k++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(lats[k] * NSEC_PER_SEC)), mq, ^{
+                @try { locateKeys(); } @catch (NSException *e) { PL(@"定位异常: %@", e); }
+            });
+        }
         dispatch_source_t tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mq);
         dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)),
                                   (uint64_t)(1.0 * NSEC_PER_SEC), (uint64_t)(0.1 * NSEC_PER_SEC));
