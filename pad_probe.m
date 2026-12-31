@@ -488,9 +488,11 @@ static uintptr_t gHitMain[kMaxHits], gHitSide[kMaxHits];
 static int gHitMainN = 0, gHitSideN = 0;
 static int64_t gPrevMain[kMaxHits], gPrevSide[kMaxHits];
 static int gHaveVal = 0;
+static int gSeenSideN = -1, gSeenMainN = -1;
 static int gMult = 1;
 static int gScanRounds = 0;
 static volatile int gScanBusy = 0;
+static double gLocInterval = 4.5;
 static NSTimer *gTimer = nil, *gLocTimer = nil;
 static dispatch_queue_t gScanQ = nil;
 static NSString *gMultPath = nil;
@@ -549,8 +551,10 @@ static void collectHits(const uint8_t *buf, size_t got, uintptr_t base, const ch
     while (*n < kMaxHits && left >= nl) {
         const uint8_t *h = findBytesN(p, left, (const uint8_t *)key, nl);
         if (!h) break;
-        arr[*n] = base + (uintptr_t)(h - buf);
-        (*n)++;
+        uintptr_t na = base + (uintptr_t)(h - buf);
+        int dup = 0;
+        for (int k = 0; k < *n; k++) if (arr[k] == na) { dup = 1; break; }
+        if (!dup) { arr[*n] = na; (*n)++; }
         size_t used = (size_t)(h - p) + nl;
         if (used > left) break;
         p += used; left -= used;
@@ -631,8 +635,11 @@ static void scanKeys(int fullMode) {
     PL(@"[w] 第%d轮[%c] 扫%dMB 顶VA=%p | 自检:log=%d bid=%d | 目标A:side=%d main=%d | 目标U16:side=%d main=%d",
        gScanRounds, fullMode ? 'F' : 'W', (int)(scanned >> 20), (void *)maxVA,
        gSelfLog, gSelfBid, gHitSideN, gHitMainN, gSideU16, gMainU16);
+    if (gHitSideN != gSeenSideN || gHitMainN != gSeenMainN) {
+        gSeenSideN = gHitSideN; gSeenMainN = gHitMainN;
+        gHaveVal = 0;                      // 有新副本才重新取基线
+    }
     if (gHitMainN || gHitSideN) {
-        gHaveVal = 0;
         for (int i = 0; i < gHitMainN; i++) {
             uint8_t b[64]; readAround(gHitMain[i], b);
             PL(@"[w] main[%d] @%p = %lld", i, (void *)gHitMain[i], readValAt(gHitMain[i]));
@@ -651,9 +658,13 @@ static void locateTick(void) {
     gScanBusy = 1;
     @try { loadMult(); scanKeys(gScanRounds % 5 == 4); } @catch (NSException *e) { PL(@"[w] 定位异常: %@", e); }
     gScanBusy = 0;
-    if (gHitSideN > 0 || gHitMainN > 0) {
-        [gLocTimer invalidate]; gLocTimer = nil;
-        PL(@"[w] 定位完成，停止扫描");
+    if ((gHitSideN > 0 || gHitMainN > 0) && gLocInterval < 60.0) {
+        gLocInterval = 20.0;
+        [gLocTimer invalidate];
+        gLocTimer = [NSTimer scheduledTimerWithTimeInterval:gLocInterval repeats:YES block:^(NSTimer *t) {
+            dispatch_async(gScanQ, ^{ @try { locateTick(); } @catch (NSException *e) { PL(@"定位异常: %@", e); } });
+        }];
+        PL(@"[w] 已定位，切慢速复查（每 20s）");
     } else if (gScanRounds >= 200) {
         [gLocTimer invalidate]; gLocTimer = nil;
         PL(@"[w] 定位放弃（200 轮）");
@@ -675,7 +686,12 @@ static void watchTick(void) {
                 int64_t target = gPrevSide[i] + d * gMult;
                 writeValAt(gHitSide[i], target);
                 int64_t chk = readValAt(gHitSide[i]);
-                PL(@"[m] 倍率写入 side[%d] %lld -> %lld (x%d) 读回=%lld", i, v, target, gMult, chk);
+                if (chk != target) {
+                    writeValAt(gHitSide[i], target);   // 再写一次
+                    chk = readValAt(gHitSide[i]);
+                }
+                PL(@"[m] 倍率 side[%d] %lld → %lld (x%d) 读回=%lld %s", i, v, target, gMult, chk,
+                   chk == target ? "OK" : "失败!");
                 if (chk > 0) v = chk;
             }
             gPrevSide[i] = v;
@@ -691,7 +707,7 @@ static void watchTick(void) {
         }
     }
     gHaveVal = 1;
-    if (tickc % 30 == 0) {
+    if (tickc % 60 == 0) {
         NSMutableString *ms = [NSMutableString stringWithFormat:@"[w] 快照 side="];
         for (int i = 0; i < gHitSideN; i++) [ms appendFormat:@"%lld%@", gPrevSide[i], (i + 1 < gHitSideN ? @"," : @"")];
         [ms appendString:@" main="];
@@ -710,13 +726,13 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v19 映射+倍率(双编码)) ========");
+        PL(@"======== pad_probe 启动 (v20 映射+倍率(正式)) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
             dispatch_async(gScanQ, ^{ @try { locateTick(); } @catch (NSException *e) { PL(@"定位异常: %@", e); } });
         }];
-        gTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+        gTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
             @try { watchTick(); } @catch (NSException *e) { PL(@"watch 异常: %@", e); }
         }];
 
