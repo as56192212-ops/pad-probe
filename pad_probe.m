@@ -493,9 +493,9 @@ static void dumpFromBuf(const char *what, int kind, const uint8_t *buf, size_t b
         if (gDumpedKind[kind]) return;
         gDumpedKind[kind] = 1;
     }
-    size_t s0 = hitOff > (64u << 10) ? hitOff - (64u << 10) : 0;
+    size_t s0 = hitOff > (2u << 20) ? hitOff - (2u << 20) : 0;
     size_t len = bufLen - s0;
-    if (len > (2u << 20)) len = (2u << 20);
+    if (len > (4u << 20)) len = (4u << 20);
     memDumpHit(what, buf + s0, len);
     PL(@"[mem] DUMP %s hitOff=%zu s0=%zu len=%zu", what, hitOff, s0, len);
     gHitTotal++;
@@ -506,10 +506,10 @@ static void memScan(void) {
         gScanBuf = (uint8_t *)malloc(kChunk);
         if (!gScanBuf) { PL(@"[mem] malloc 失败，放弃扫描"); return; }
     }
-    static const char *needles[] = {"UnlockAllPercent", "mission_controlling_file.json",
-                                    "MissionFinishedNum", "MainMission", "EconomySettings"};
+    static const char *needles[] = {"mainMissionFinishedNum", "QuestConfig",
+                                    "mission_controlling_file.json", "MissionFinishedNum"};
     static const uint8_t kPK[6] = {0x50, 0x4b, 0x03, 0x04, 0x14, 0x00};
-    int nn = 5, total = 0, regions = 0;
+    int nn = 4, total = 0, regions = 0;
     size_t scanned = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     vm_address_t addr = 0;
@@ -564,9 +564,9 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gCCDumpPath = [docs stringByAppendingPathComponent:@"cc_dump.bin"];
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v11 映射+安全大块倒出) ========");
+        PL(@"======== pad_probe 启动 (v12 映射+进度结构定位) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
-        double ats[3] = {10.0, 40.0, 75.0};
+        double ats[3] = {12.0, 45.0, 80.0};
         dispatch_queue_t mq = dispatch_queue_create("pad.memscan", DISPATCH_QUEUE_SERIAL);
         for (int k = 0; k < 3; k++) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ats[k] * NSEC_PER_SEC)), mq, ^{
