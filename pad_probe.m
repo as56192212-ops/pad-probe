@@ -681,48 +681,92 @@ static void scanCands(void) {
     gCandBusy = 0;
 }
 
-// ---- 3) 只读轮询：谁变 +1 且 20 秒稳定 ----
+// ---- 2.5) 把疑似地址周围 256 字节存档，方便离线分析 ----
+static void dumpAround(const char *tag, uintptr_t a) {
+    uint8_t b[256];
+    uint64_t got = 0;
+    uintptr_t bs = a > 128 ? a - 128 : a;
+    if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)bs, 256,
+                               (uint64_t)(uintptr_t)b, &got) != KERN_SUCCESS || got != 256) {
+        PL(@"[d] 读取 %p 失败", (void *)a);
+        return;
+    }
+    logHex(tag, a, b);
+    NSString *path = [gLogPath stringByDeletingLastPathComponent];
+    path = [path stringByAppendingPathComponent:@"cand_dump.bin"];
+    NSMutableData *d = [NSMutableData data];
+    uint64_t addr = (uint64_t)a;
+    [d appendBytes:&addr length:8];
+    [d appendBytes:b length:256];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        [fh seekToEndOfFile];
+        [fh writeData:d];
+        [fh closeFile];
+    } else {
+        [d writeToFile:path atomically:YES];
+    }
+    PL(@"[d] 已存 cand_dump.bin（%p）", (void *)a);
+}
+
+// ---- 3) 只读轮询：跟踪疑似槽位的值变化，稳定 8 秒才算真计数 ----
+static int64_t gSusLast[kMaxSus];
+static double  gSusStableT[kMaxSus];
+
 static void watchTick(void) {
     if (gBase == INT64_MIN || gCandN == 0) return;
     int64_t target = gBase + 1;
-    int changed = 0;
+    // 3a) 从候选里发现"变成 基线+1"的新槽位
     for (int i = 0; i < gCandN; i++) {
         uintptr_t a = gCand[i];
         if (!a) continue;
         int64_t v = readI64(a);
         if (v == INT64_MIN) { gCand[i] = 0; continue; }
         if (v == gBase) continue;
-        if (v != target) { gCand[i] = 0; continue; }      // 别的值 → 无关槽，丢弃
-        changed++;
+        if (v != target) { gCand[i] = 0; continue; }
         int idx = -1;
         for (int k = 0; k < gSusN; k++) if (gSusAddr[k] == a) { idx = k; break; }
         if (idx < 0 && gSusN < kMaxSus) {
             idx = gSusN++;
-            gSusAddr[idx] = a; gSusT[idx] = CFAbsoluteTimeGetCurrent(); gSusDone[idx] = 0;
-            PL(@"[?] 出现 %lld @%p（开始计时 20 秒）", v, (void *)a);
-        } else if (idx >= 0 && !gSusDone[idx]) {
-            if (CFAbsoluteTimeGetCurrent() - gSusT[idx] >= 20.0) {
-                int64_t chk = readI64(a);
-                if (chk == target) {
-                    uint8_t b[128]; uint64_t got = 0;
-                    if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)(a - 64), 128,
-                                               (uint64_t)(uintptr_t)b, &got) == KERN_SUCCESS && got == 128) {
-                        logHex("STABLE", a, b);
-                    }
-                    PL(@"[V] 疑似真计数 @%p = %lld 稳定20秒 ✅", (void *)a, chk);
-                    gSusDone[idx] = 1;
-                } else if (chk == gBase) {
-                    gSusT[idx] = CFAbsoluteTimeGetCurrent();   // 回退，重新计时
-                } else {
-                    gSusDone[idx] = 1;                          // 又变了，不是它
-                    PL(@"[-] 不稳定，排除 @%p = %lld", (void *)a, chk);
+            gSusAddr[idx] = a; gSusT[idx] = CFAbsoluteTimeGetCurrent();
+            gSusDone[idx] = 0; gSusLast[idx] = target; gSusStableT[idx] = gSusT[idx];
+            PL(@"[?] 新增疑似 @%p = %lld", (void *)a, v);
+            @try { dumpAround("NEW", a); } @catch (NSException *e) { }
+        }
+    }
+    // 3b) 跟踪每个疑似槽位的值历史
+    double now = CFAbsoluteTimeGetCurrent();
+    for (int k = 0; k < gSusN; k++) {
+        if (!gSusAddr[k]) continue;
+        int64_t v = readI64(gSusAddr[k]);
+        if (v == INT64_MIN) { gSusAddr[k] = 0; continue; }
+        if (v != gSusLast[k]) {
+            PL(@"[=] @%p %lld -> %lld", (void *)gSusAddr[k], gSusLast[k], v);
+            gSusLast[k] = v;
+        }
+        if (v == target) {
+            if (now - gSusStableT[k] >= 8.0 && !gSusDone[k]) {
+                uint8_t b[128]; uint64_t got = 0;
+                if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)(gSusAddr[k] - 64), 128,
+                                           (uint64_t)(uintptr_t)b, &got) == KERN_SUCCESS && got == 128) {
+                    logHex("STABLE", gSusAddr[k], b);
                 }
+                PL(@"[V] 疑似真计数 @%p = %lld 稳定8秒 ✅", (void *)gSusAddr[k], v);
+                gSusDone[k] = 1;
             }
+        } else {
+            gSusStableT[k] = now;    // 不是目标值，重新计时
         }
     }
     static int tickc = 0;
     tickc++;
-    if (tickc % 60 == 0) PL(@"[s] 轮询中 基线=%lld 候选=%d 疑似=%d", gBase, gCandN, gSusN);
+    if (tickc % 5 == 0) {
+        NSMutableString *ms = [NSMutableString stringWithFormat:@"[s] 轮询 基线=%lld 候选=%d", gBase, gCandN];
+        for (int k = 0; k < gSusN; k++) {
+            if (gSusAddr[k]) [ms appendFormat:@" | %p=%lld%s", (void *)gSusAddr[k], readI64(gSusAddr[k]), gSusDone[k] ? "(稳定)" : ""];
+        }
+        PL(@"%@", ms);
+    }
 }
 
 // ---- 4) 调度（只读，不写任何内存）----
@@ -756,7 +800,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v23 映射+只读侦测) ========");
+        PL(@"======== pad_probe 启动 (v24 映射+只读侦测) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
