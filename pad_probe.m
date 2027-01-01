@@ -543,10 +543,11 @@ static void writeI64At(uintptr_t a, int64_t v) {
 static void loadMult(void) {
     if (!gMultPath) return;
     NSString *s = [NSString stringWithContentsOfFile:gMultPath encoding:NSUTF8StringEncoding error:nil];
-    int m = s ? (int)[s intValue] : 1;
+    int m = s ? (int)[s intValue] : 0;
+    if (!s || m <= 0) { m = 3; PL(@"[m] 倍率文件缺失，用默认 3 (%@)", gMultPath.lastPathComponent); }
     if (m < 1) m = 1;
     if (m > 20) m = 20;
-    if (m != gMult) { gMult = m; PL(@"[m] 倍率改为 %d", gMult); }
+    if (m != gMult) { gMult = m; PL(@"[m] 倍率 = %d", gMult); }
 }
 
 static void collectHits(const uint8_t *buf, size_t got, uintptr_t base, const char *key,
@@ -574,6 +575,7 @@ static void collectHits(const uint8_t *buf, size_t got, uintptr_t base, const ch
 #define kMaxUp   40      // 允许的最大增量（超过视为垃圾）
 static int64_t gBase = INT64_MIN;
 static uintptr_t gCand[kMaxCand];
+static int64_t   gCandVal[kMaxCand];
 static int gCandN = 0;
 static uintptr_t gSusAddr[kMaxSus];
 static double gSusT[kMaxSus];
@@ -677,7 +679,7 @@ static void scanCands(void) {
             for (; i + 8 <= got; i += 8) {
                 int32_t *w = (int32_t *)(gScanBuf + i);
                 if (w[0] == v32 && w[1] == 0) {
-                    if (gCandN < kMaxCand) gCand[gCandN++] = ra + i;
+                    if (gCandN < kMaxCand) { gCand[gCandN] = ra + i; gCandVal[gCandN] = v32; gCandN++; }
                 }
             }
             off += got;
@@ -686,7 +688,7 @@ static void scanCands(void) {
     int kept = 0;
     for (int i = 0; i < gCandN; i++) {
         int64_t v = readI64(gCand[i]);
-        if (v >= gBase && v <= gBase + kMaxUp) gCand[kept++] = gCand[i];
+        if (v >= gBase && v <= gBase + kMaxUp) { gCand[kept] = gCand[i]; gCandVal[kept] = v; kept++; }
     }
     PL(@"[s] 候选 %d 个（校验后 %d，基线 %lld，扫 %dMB）", gCandN, kept, gBase, (int)(scanned >> 20));
     gCandN = kept;
@@ -734,6 +736,9 @@ static int64_t   gBaseFound = 0;
 static int64_t   gBoost = 0;      // 因为倍率额外加了多少
 
 static void watchTick(void) {
+    static double lastM = 0;                     // 每 5 秒重读一次倍率文件
+    double n0 = CFAbsoluteTimeGetCurrent();
+    if (n0 - lastM > 5.0) { lastM = n0; @try { loadMult(); } @catch (NSException *e) { } }
     if (gBase == INT64_MIN) return;
 
     if (gLocked) {                       // ===== 阶段B：锁定后只看它，按倍率追加 =====
@@ -766,33 +771,40 @@ static void watchTick(void) {
         return;
     }
 
-    // ===== 阶段A：在候选里找"涨上去了且没回落"的那个 =====
+    // ===== 阶段A：只认"监视期间观察到的上涨"=====
     double now = CFAbsoluteTimeGetCurrent();
     for (int i = 0; i < gCandN; i++) {
         uintptr_t a = gCand[i];
         if (!a) continue;
         int64_t v = readI64(a);
         if (v == INT64_MIN) { gCand[i] = 0; continue; }
-        if (v == gBase) continue;
-        if (v <= gBase || v > gBase + kMaxUp) { gCand[i] = 0; continue; }   // 越界 → 垃圾槽
+        int64_t prev = gCandVal[i];
+        if (v == prev) continue;
+        int64_t d = v - prev;
+        gCandVal[i] = v;
+        if (d <= 0 || d > kMaxUp) continue;          // 下降或暴涨 → 不是计数
         int idx = -1;
         for (int k = 0; k < gActN; k++) if (gActAddr[k] == a) { idx = k; break; }
         if (idx < 0 && gActN < kMaxSus) {
             idx = gActN++;
-            gActAddr[idx] = a; gActT[idx] = now; gActVal[idx] = v;
-            PL(@"[?] 活跃计数 @%p = %lld（基线 %lld）", (void *)a, v, gBase);
-            @try { dumpAround("ACT", a); } @catch (NSException *e) { }
-        } else if (idx >= 0) {
-            if (v != gActVal[idx]) {
-                PL(@"[=] 0x%lx %lld -> %lld", (unsigned long)a, gActVal[idx], v);
-                gActVal[idx] = v;
-            }
-            if (now - gActT[idx] >= 10.0) {                  // 10 秒没回落 → 认定
-                gLockAddr = a; gLockVal = v; gLocked = 1;
-                PL(@"[L] 锁定活跃计数 0x%lx = %lld（基线 %lld，倍率 x%d）",
-                   (unsigned long)a, v, gBase, gMult);
-                break;
-            }
+            gActAddr[idx] = a; gActT[idx] = now; gActVal[idx] = prev;
+            PL(@"[?] 观察到上涨 @%p %lld→%lld (基线 %lld)", (void *)a, prev, v, gBase);
+            @try { dumpAround("UP", a); } @catch (NSException *e) { }
+        }
+    }
+    // 阶段A2：涨过之后 10 秒不回落 → 认定并锁定
+    for (int k = 0; k < gActN && !gLocked; k++) {
+        if (!gActAddr[k]) continue;
+        int64_t v = readI64(gActAddr[k]);
+        if (v == INT64_MIN) { gActAddr[k] = 0; continue; }
+        if (v <= gActVal[k]) {                          // 回落到起点 → 无关
+            PL(@"[-] 回落排除 @%p = %lld", (void *)gActAddr[k], v);
+            gActAddr[k] = 0; continue;
+        }
+        if (now - gActT[k] >= 10.0) {
+            gLockAddr = gActAddr[k]; gLockVal = v; gLocked = 1;
+            PL(@"[L] 锁定活跃计数 0x%lx = %lld（基线 %lld，倍率 x%d）",
+               (unsigned long)gLockAddr, v, gBase, gMult);
         }
     }
     static int tickc = 0;
@@ -839,7 +851,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v27 映射+倍率) ========");
+        PL(@"======== pad_probe 启动 (v29 映射+倍率) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
