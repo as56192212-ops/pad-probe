@@ -1,0 +1,42 @@
+name: build-rust-cheat
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld unzip curl
+
+      - name: Fetch iOS SDK
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks
+          cd sdks && git sparse-checkout set iPhoneOS14.5.sdk && cd ..
+
+      - name: Compile dylib
+        run: |
+          SDK="$PWD/sdks/iPhoneOS14.5.sdk"
+          if clang -target arm64-apple-ios13.0 -isysroot "$SDK" -fobjc-arc -O2 -dynamiclib -fuse-ld=lld \
+              -install_name @executable_path/Frameworks/rust_cheat.dylib \
+              -framework UIKit -framework Foundation \
+              -o rust_cheat.dylib rust_cheat.m > build.log 2>&1; then
+            echo "COMPILE_OK"; ls -l rust_cheat.dylib;
+          else
+            echo "::error::CLANG_FAIL $(grep -m5 'error:' build.log | tr '\n' '|')";
+            tail -40 build.log;
+            exit 1;
+          fi
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete rust --cleanup-tag --yes || true
+          gh release create rust rust_cheat.dylib --title "rust_cheat" --notes "Rusted Warfare cheat dylib"
