@@ -595,6 +595,113 @@ static uintptr_t gLockAddr = 0;
 static int64_t   gLockVal = 0;
 static int       gLocked = 0;
 
+// ===== v31：两次快照差分（不依赖任何键串/基线）=====
+static uintptr_t *gSites = NULL;
+static int32_t   *gOldV  = NULL;
+static int        gSiteN = 0, gSiteCap = 400000;
+static int        gT1Done = 0, gT2Done = 0;
+
+static void collectSites(void) {
+    if (!gSites) {
+        gSites = (uintptr_t *)malloc(sizeof(uintptr_t) * gSiteCap);
+        gOldV  = (int32_t *)malloc(sizeof(int32_t) * gSiteCap);
+    }
+    if (!gSites || !gOldV) { PL(@"[D] 内存不足"); return; }
+    gSiteN = 0;
+    vm_address_t addr = 0;
+    size_t scanned = 0;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    while (scanned < (3500u << 20) && gSiteN < gSiteCap) {
+        if (CFAbsoluteTimeGetCurrent() - t0 > 40.0) break;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &cnt, &obj);
+        if (kr != KERN_SUCCESS) break;
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        vm_address_t base = addr; vm_size_t rsize = size; addr += size;
+        if (!(info.protection & VM_PROT_WRITE) || rsize <= 4096) continue;
+        size_t off = 0;
+        while (off < rsize && gSiteN < gSiteCap) {
+            size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
+            uint64_t got64 = 0;
+            kr = mach_vm_read_overwrite(mach_task_self(), (uint64_t)(base + off), (uint64_t)want,
+                                        (uint64_t)(uintptr_t)gScanBuf, &got64);
+            if (kr != KERN_SUCCESS || got64 == 0) { off += want; continue; }
+            size_t got = (size_t)got64;
+            scanned += got;
+            uintptr_t ra = (uintptr_t)(base + off);
+            size_t i = 0;
+            if (ra & 7) i = (size_t)(8 - (ra & 7));
+            for (; i + 8 <= got && gSiteN < gSiteCap; i += 8) {
+                int32_t lo = *(int32_t *)(gScanBuf + i);
+                int32_t hi = *(int32_t *)(gScanBuf + i + 4);
+                if (hi == 0 && lo >= 1 && lo <= 300000) {
+                    gSites[gSiteN] = ra + i;
+                    gOldV[gSiteN] = lo;
+                    gSiteN++;
+                }
+            }
+            off += got;
+        }
+    }
+    PL(@"[D] 快照1 采集 %d 个小整数槽（扫 %dMB）", gSiteN, (int)(scanned >> 20));
+}
+
+static void diffSites(void) {
+    if (gSiteN == 0) return;
+    NSString *dir = [gLogPath stringByDeletingLastPathComponent];
+    NSString *path = [dir stringByAppendingPathComponent:@"diff.bin"];
+    NSMutableData *out = [NSMutableData data];
+    int changes = 0, logged = 0;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    for (int i = 0; i < gSiteN; i++) {
+        int32_t v = 0; uint64_t got = 0;
+        if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)gSites[i], 8,
+                                   (uint64_t)(uintptr_t)&v, &got) != KERN_SUCCESS || got < 8) continue;
+        int32_t o = gOldV[i];
+        if (v <= o) continue;
+        int32_t d = v - o;
+        if (d < 1 || d > 30) continue;
+        changes++;
+        uint8_t ctx[112]; uint64_t g2 = 0;
+        uintptr_t bs = gSites[i] > 48 ? gSites[i] - 48 : gSites[i];
+        if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)bs, 112,
+                                   (uint64_t)(uintptr_t)ctx, &g2) != KERN_SUCCESS || g2 < 112) memset(ctx, 0, 112);
+        uint64_t a64 = (uint64_t)gSites[i];
+        [out appendBytes:&a64 length:8];
+        [out appendBytes:&o length:4];
+        [out appendBytes:&v length:4];
+        [out appendBytes:ctx length:112];
+        if (logged < 300) {
+            PL(@"[D] 0x%lx %d→%d (+%d)", (unsigned long)gSites[i], o, v, d);
+            logHex("CTX", gSites[i], ctx);
+            logged++;
+        }
+    }
+    [out writeToFile:path atomically:YES];
+    PL(@"[D] 差分完成：%d 个槽位上涨（用时 %.1fs），已写 diff.bin (%luB)",
+       changes, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)out.length);
+}
+
+static void diffTick(void) {
+    static double gStartT = 0;
+    if (gStartT == 0) gStartT = CFAbsoluteTimeGetCurrent();
+    double now = CFAbsoluteTimeGetCurrent();
+    if (gSiteN == 0 && gSites == NULL) {
+        if (now - gStartT < 60.0) return;
+        @try { collectSites(); } @catch (NSException *e) { PL(@"[D] 采集异常: %@", e); }
+        gT1Done = 1;
+        return;
+    }
+    if (!gT2Done && now - gStartT > 210.0) {
+        gT2Done = 1;
+        @try { diffSites(); } @catch (NSException *e) { PL(@"[D] 差分异常: %@", e); }
+    }
+}
+
 // ---- 0) 结构锚点：用那张计数表里稳定的 5 个数字作为指针 ----
 // 布局（来自 cand_dump）：[141][50][23981][3][1995][0][计数][0][0][0][4][18]
 // 计数 = 23981 那个 u64 的地址 + 0x20
@@ -903,6 +1010,7 @@ static void locateTick(void) {
     static double lastCand = 0;
     double now = CFAbsoluteTimeGetCurrent();
     if (gLocked) return;
+    if (!gT2Done) { diffTick(); return; }      // v31：差分模式优先，其余扫描全停
     if (!gAnchorDone && now - lastAnchor > 15.0) {
         if (gScanBusy) return;
         lastAnchor = now;
@@ -948,7 +1056,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v30 映射+倍率) ========");
+        PL(@"======== pad_probe 启动 (v31 映射+差分) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
