@@ -561,27 +561,68 @@ static void collectHits(const uint8_t *buf, size_t got, uintptr_t base, const ch
     }
 }
 
-static int gSelfLog = 0, gSelfBid = 0, gSideU16 = 0, gMainU16 = 0;
-static uintptr_t gSideU16Addr = 0;
+#define kMaxEnt 16
+typedef struct { uintptr_t keyAddr; uintptr_t valAddr; char key[44]; int64_t prev; } Ent;
+static Ent gEnt[kMaxEnt];
+static int gEntN = 0;
+static int gSelfLog = 0, gSelfBid = 0;
 
-static void scanKeys(int fullMode) {
+static int64_t readI64(uintptr_t a) {
+    int64_t v = 0; uint64_t got = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)a, 8,
+                               (uint64_t)(uintptr_t)&v, &got) != KERN_SUCCESS || got < 8) return INT64_MIN;
+    return v;
+}
+
+static void writeI64(uintptr_t a, int64_t v) {
+    if (!addrWritable(a)) { PL(@"[x] 不可写 @%p", (void *)a); return; }
+    *(volatile int64_t *)a = v;
+}
+
+// 命中点 hit 指向 "...FinishedNum" 的最后一个字符之后；值在 hit+13
+static void registerHit(uintptr_t hitAddr) {
+    uintptr_t keyAddr = (uintptr_t)-1;
+    char key[44] = {0};
+    uint8_t b[96];
+    uint64_t got = 0;
+    uintptr_t baseA = hitAddr - 60;          // b[60] = 命中末字符
+    if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)baseA, 96,
+                               (uint64_t)(uintptr_t)b, &got) != KERN_SUCCESS || got < 96) return;
+    int p0 = 50;                             // "FinishedNum" 起点（11 字符，末字符在 60）
+    int st = p0;
+    while (st > 0 && b[st - 1] >= 0x21 && b[st - 1] <= 0x7e) st--;
+    int kn = 60 - st + 1;                    // 键长
+    if (kn < 11 || kn >= 44) return;
+    memcpy(key, b + st, (size_t)kn);
+    key[kn] = 0;
+    keyAddr = baseA + (uintptr_t)st;
+    if (b[61] != 0x00 || b[62] != (uint8_t)kn) return;   // 强校验：0x00 + 键长
+    uintptr_t valAddr = hitAddr + 3;          // 末字符 +1=0x00 +2=长度 后即 8 字节值
+    for (int i = 0; i < gEntN; i++) if (gEnt[i].keyAddr == keyAddr) return;
+    if (gEntN >= kMaxEnt) return;
+    int64_t v = readI64(valAddr);
+    if (v == INT64_MIN) return;
+    gEnt[gEntN].keyAddr = keyAddr;
+    gEnt[gEntN].valAddr = valAddr;
+    memcpy(gEnt[gEntN].key, key, (size_t)kn + 1);
+    gEnt[gEntN].prev = v;
+    gEntN++;
+    PL(@"[k] 注册 %s = %lld 键@%p 值@%p", key, v, (void *)keyAddr, (void *)valAddr);
+}
+
+static void scanFinishedKeys(int fullMode) {
     if (!gScanBuf) gScanBuf = (uint8_t *)malloc(kChunk);
     if (!gScanBuf) { PL(@"[w] malloc 失败"); return; }
     gScanRounds++;
-    const char *kM = "mainMissionFinishedNum";
-    const char *kS = "sideMissionFinishedNum";
-    const char *kL = "pad_probe.log";                 // 自检：我们自己的 NSString 一定在堆里
-    const char *kB = "AmazingSpiderMan2";             // 自检：bundle id
-    size_t nlM = strlen(kM), nlS = strlen(kS), nlL = strlen(kL), nlB = strlen(kB);
-    uint16_t u16S[48], u16M[48];
-    int nlS16 = 0, nlM16 = 0;
-    for (size_t i = 0; i < nlS; i++) { u16S[nlS16++] = (uint16_t)kS[i]; }
-    for (size_t i = 0; i < nlM; i++) { u16M[nlM16++] = (uint16_t)kM[i]; }
+    const char *needle = "FinishedNum";
+    size_t nl = strlen(needle);
+    const char *kL = "pad_probe.log";
+    const char *kB = "AmazingSpiderMan2";
     vm_address_t addr = 0;
     size_t scanned = 0;
-    int regions = 0, skipped = 0;
     uintptr_t maxVA = 0;
-    gSelfLog = 0; gSelfBid = 0; gSideU16 = 0; gMainU16 = 0;
+    gSelfLog = 0; gSelfBid = 0;
+    int found = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     double budget = fullMode ? 8.0 : 3.0;
     while (scanned < (3500u << 20)) {
@@ -596,9 +637,8 @@ static void scanKeys(int fullMode) {
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
         vm_address_t base = addr; vm_size_t rsize = size; addr += size;
         maxVA = (uintptr_t)(base + rsize);
-        regions++;
-        if (!(info.protection & VM_PROT_READ) || rsize <= 4096) { skipped++; continue; }
-        if (!fullMode && !(info.protection & VM_PROT_WRITE)) { skipped++; continue; }
+        if (!(info.protection & VM_PROT_READ) || rsize <= 4096) continue;
+        if (!fullMode && !(info.protection & VM_PROT_WRITE)) continue;
         size_t off = 0;
         while (off < rsize) {
             size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
@@ -609,110 +649,83 @@ static void scanKeys(int fullMode) {
             size_t got = (size_t)got64;
             scanned += got;
             uintptr_t rbase = (uintptr_t)(base + off);
-            collectHits(gScanBuf, got, rbase, kS, nlS, gHitSide, &gHitSideN);
-            collectHits(gScanBuf, got, rbase, kM, nlM, gHitMain, &gHitMainN);
-            if (gSideU16 == 0) {
-                const uint8_t *h = findBytesN(gScanBuf, got, (const uint8_t *)u16S, (size_t)nlS16 * 2);
-                if (h) { gSideU16++; gSideU16Addr = rbase + (uintptr_t)(h - gScanBuf); }
+            const uint8_t *p = gScanBuf; size_t left = got;
+            while (left >= nl) {
+                const uint8_t *h = findBytesN(p, left, (const uint8_t *)needle, nl);
+                if (!h) break;
+                registerHit(rbase + (uintptr_t)(h - gScanBuf) + nl - 1);
+                found++;
+                size_t used = (size_t)(h - p) + nl;
+                if (used > left) break;
+                p += used; left -= used;
+                if (found > 40) break;
             }
-            if (gMainU16 == 0) {
-                const uint8_t *h = findBytesN(gScanBuf, got, (const uint8_t *)u16M, (size_t)nlM16 * 2);
-                if (h) gMainU16++;
-            }
-            if (gSelfLog == 0) {
-                const uint8_t *h = findBytesN(gScanBuf, got, (const uint8_t *)kL, nlL);
-                if (h) gSelfLog++;
-            }
-            if (gSelfBid == 0) {
-                const uint8_t *h = findBytesN(gScanBuf, got, (const uint8_t *)kB, nlB);
-                if (h) gSelfBid++;
-            }
+            if (gSelfLog == 0 && findBytesN(gScanBuf, got, (const uint8_t *)kL, strlen(kL))) gSelfLog = 1;
+            if (gSelfBid == 0 && findBytesN(gScanBuf, got, (const uint8_t *)kB, strlen(kB))) gSelfBid = 1;
             off += got;
-            if (gHitSideN >= 4 && gHitMainN >= 4 && gSideU16 && gSelfLog && gSelfBid) break;
+            if (found > 40) break;
         }
-        if (gHitSideN >= 4 && gHitMainN >= 4 && gSideU16 && gSelfLog && gSelfBid) break;
+        if (found > 40) break;
     }
-    PL(@"[w] 第%d轮[%c] 扫%dMB 顶VA=%p | 自检:log=%d bid=%d | 目标A:side=%d main=%d | 目标U16:side=%d main=%d",
+    PL(@"[w] 第%d轮[%c] 扫%dMB 顶VA=%p 自检 log=%d bid=%d 本轮命中=%d 已注册=%d",
        gScanRounds, fullMode ? 'F' : 'W', (int)(scanned >> 20), (void *)maxVA,
-       gSelfLog, gSelfBid, gHitSideN, gHitMainN, gSideU16, gMainU16);
-    if (gHitSideN != gSeenSideN || gHitMainN != gSeenMainN) {
-        gSeenSideN = gHitSideN; gSeenMainN = gHitMainN;
-        gHaveVal = 0;                      // 有新副本才重新取基线
-    }
-    if (gHitMainN || gHitSideN) {
-        for (int i = 0; i < gHitMainN; i++) {
-            uint8_t b[64]; readAround(gHitMain[i], b);
-            PL(@"[w] main[%d] @%p = %lld", i, (void *)gHitMain[i], readValAt(gHitMain[i]));
-            logHex("main", gHitMain[i], b);
-        }
-        for (int i = 0; i < gHitSideN; i++) {
-            uint8_t b[64]; readAround(gHitSide[i], b);
-            PL(@"[w] side[%d] @%p = %lld", i, (void *)gHitSide[i], readValAt(gHitSide[i]));
-            logHex("side", gHitSide[i], b);
-        }
+       gSelfLog, gSelfBid, found, gEntN);
+    if (found > 0) {
+        NSMutableString *ms = [NSMutableString string];
+        for (int i = 0; i < gEntN; i++) [ms appendFormat:@" %s=%lld", gEnt[i].key, gEnt[i].prev];
+        PL(@"[k] 当前清单:%@", ms);
     }
 }
 
 static void locateTick(void) {
     if (gScanBusy) return;
     gScanBusy = 1;
-    @try { loadMult(); scanKeys(gScanRounds % 5 == 4); } @catch (NSException *e) { PL(@"[w] 定位异常: %@", e); }
+    @try { loadMult(); scanFinishedKeys(gScanRounds % 5 == 4); } @catch (NSException *e) { PL(@"[w] 定位异常: %@", e); }
     gScanBusy = 0;
-    if ((gHitSideN > 0 || gHitMainN > 0) && gLocInterval < 60.0) {
-        gLocInterval = 20.0;
-        [gLocTimer invalidate];
-        gLocTimer = [NSTimer scheduledTimerWithTimeInterval:gLocInterval repeats:YES block:^(NSTimer *t) {
-            dispatch_async(gScanQ, ^{ @try { locateTick(); } @catch (NSException *e) { PL(@"定位异常: %@", e); } });
-        }];
-        PL(@"[w] 已定位，切慢速复查（每 20s）");
+    if (gEntN > 0 && gLocInterval < 60.0) {
+        gLocInterval = 15.0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [gLocTimer invalidate];
+            gLocTimer = [NSTimer scheduledTimerWithTimeInterval:gLocInterval repeats:YES block:^(NSTimer *t) {
+                dispatch_async(gScanQ, ^{ @try { locateTick(); } @catch (NSException *e) { PL(@"定位异常: %@", e); } });
+            }];
+            PL(@"[w] 已注册 %d 个计数，转 15s 复查", gEntN);
+        });
     } else if (gScanRounds >= 200) {
-        [gLocTimer invalidate]; gLocTimer = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [gLocTimer invalidate]; gLocTimer = nil;
+        });
         PL(@"[w] 定位放弃（200 轮）");
     }
 }
 
 static void watchTick(void) {
-    if (!gHitMainN && !gHitSideN) return;
+    if (gEntN == 0) return;
     static int tickc = 0;
     tickc++;
-    for (int i = 0; i < gHitSideN; i++) {
-        int64_t v = readValAt(gHitSide[i]);
-        if (v < 0) continue;
-        if (!gHaveVal) { PL(@"[w] 初值 side[%d] = %lld", i, v); gPrevSide[i] = v; continue; }
-        if (v != gPrevSide[i]) {
-            int64_t d = v - gPrevSide[i];
-            PL(@"[w] 变化 side[%d] %lld -> %lld (%+lld)", i, gPrevSide[i], v, d);
-            if (gMult > 1 && d > 0 && d <= 8) {
-                int64_t target = gPrevSide[i] + d * gMult;
-                writeValAt(gHitSide[i], target);
-                int64_t chk = readValAt(gHitSide[i]);
-                if (chk != target) {
-                    writeValAt(gHitSide[i], target);   // 再写一次
-                    chk = readValAt(gHitSide[i]);
-                }
-                PL(@"[m] 倍率 side[%d] %lld → %lld (x%d) 读回=%lld %s", i, v, target, gMult, chk,
-                   chk == target ? "OK" : "失败!");
-                if (chk > 0) v = chk;
-            }
-            gPrevSide[i] = v;
+    for (int i = 0; i < gEntN; i++) {
+        uintptr_t va = gEnt[i].valAddr;
+        int64_t v = readI64(va);
+        if (v == INT64_MIN) continue;
+        int64_t old = gEnt[i].prev;
+        if (v == old) continue;
+        int64_t d = v - old;
+        PL(@"[w] 变化 %s %lld -> %lld (%+lld)", gEnt[i].key, old, v, d);
+        if (strcmp(gEnt[i].key, "sideMissionFinishedNum") == 0 && gMult > 1 && d > 0 && d <= 8) {
+            int64_t target = old + d * gMult;
+            writeI64(va, target);
+            int64_t chk = readI64(va);
+            if (chk != target) { writeI64(va, target); chk = readI64(va); }
+            PL(@"[m] 倍率 %s %lld → %lld (x%d) 读回=%lld %s", gEnt[i].key, v, target, gMult, chk,
+               chk == target ? "OK" : "失败!");
+            if (chk != INT64_MIN) v = chk;
         }
+        gEnt[i].prev = v;
     }
-    for (int i = 0; i < gHitMainN; i++) {
-        int64_t v = readValAt(gHitMain[i]);
-        if (v < 0) continue;
-        if (!gHaveVal) { PL(@"[w] 初值 main[%d] = %lld", i, v); gPrevMain[i] = v; continue; }
-        if (v != gPrevMain[i]) {
-            PL(@"[w] 变化 main[%d] %lld -> %lld (%+lld)", i, gPrevMain[i], v, v - gPrevMain[i]);
-            gPrevMain[i] = v;
-        }
-    }
-    gHaveVal = 1;
-    if (tickc % 60 == 0) {
-        NSMutableString *ms = [NSMutableString stringWithFormat:@"[w] 快照 side="];
-        for (int i = 0; i < gHitSideN; i++) [ms appendFormat:@"%lld%@", gPrevSide[i], (i + 1 < gHitSideN ? @"," : @"")];
-        [ms appendString:@" main="];
-        for (int i = 0; i < gHitMainN; i++) [ms appendFormat:@"%lld%@", gPrevMain[i], (i + 1 < gHitMainN ? @"," : @"")];
-        PL(@"%@ x%d", ms, gMult);
+    if (tickc % 40 == 0) {
+        NSMutableString *ms = [NSMutableString string];
+        for (int i = 0; i < gEntN; i++) [ms appendFormat:@" %s=%lld", gEnt[i].key, gEnt[i].prev];
+        PL(@"[w] 清单%@ x%d", ms, gMult);
     }
 }
 
@@ -726,7 +739,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v20 映射+倍率(正式)) ========");
+        PL(@"======== pad_probe 启动 (v21 映射+倍率(全计数追踪)) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
