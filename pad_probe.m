@@ -1000,7 +1000,7 @@ static int64_t   gBoost = 0;      // 因为倍率额外加了多少
 static void watchTick(void) {
     static double lastM = 0;                     // 每 5 秒重读一次倍率文件
     double n0 = CFAbsoluteTimeGetCurrent();
-    if (n0 - lastM > 5.0) { lastM = n0; @try { loadMult(); } @catch (NSException *e) { } }
+    (void)lastM; (void)n0;   /* v33：不再读倍率文件 */
     if (gBase == INT64_MIN) return;
 
     if (gLocked) {                       // ===== 阶段B：锁定后只看它，按倍率追加 =====
@@ -1128,12 +1128,9 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v32 事件监视) ========");
-        @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
+        PL(@"======== pad_probe 启动 (v33 手柄纯净版) ========");
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
-        gLocTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
-            dispatch_async(gScanQ, ^{ @try { locateTick(); } @catch (NSException *e) { PL(@"定位异常: %@", e); } });
-        }];
+        /* v33：内存扫描/定位全部关闭，只保留手柄映射 */
         gTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
             @try { watchTick(); } @catch (NSException *e) { PL(@"watch 异常: %@", e); }
         }];
