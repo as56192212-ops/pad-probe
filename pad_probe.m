@@ -600,7 +600,7 @@ static void scanStatic(int fullMode) {
     size_t scanned = 0;
     gSelfLog = 0; gSelfBid = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    double budget = fullMode ? 8.0 : 3.0;
+    double budget = fullMode ? 45.0 : 4.0;
     while (scanned < (3500u << 20)) {
         if (CFAbsoluteTimeGetCurrent() - t0 > budget) break;
         vm_size_t size = 0;
@@ -801,30 +801,33 @@ static void watchTick(void) {
     }
 }
 
-// ---- 4) 调度（只读，不写任何内存）----
+// ---- 4) 调度：每 20 秒做一次"整轮全量扫描"，找到基线后就只扫一次候选 ----
 static void locateTick(void) {
-    if (gScanBusy) return;
-    gScanBusy = 1;
-    @try { loadMult(); } @catch (NSException *e) { }
+    static double lastStatic = 0;
+    static double lastCand = 0;
+    double now = CFAbsoluteTimeGetCurrent();
     if (gBase == INT64_MIN) {
-        @try { scanStatic(gScanRounds % 5 == 4); } @catch (NSException *e) { PL(@"[s] 静态扫描异常: %@", e); }
-        if (gBase != INT64_MIN && !gScanned && !gCandBusy) {
+        if (gScanBusy || now - lastStatic < 20.0) return;
+        lastStatic = now;
+        gScanBusy = 1;
+        double t0 = now;
+        @try { scanStatic(1); } @catch (NSException *e) { PL(@"[s] 静态扫描异常: %@", e); }
+        PL(@"[s] 静态扫描用时 %.1fs（第%d次尝试）", CFAbsoluteTimeGetCurrent() - t0, gScanRounds);
+        gScanBusy = 0;
+        if (gBase != INT64_MIN && !gScanned) {
             gScanned = 1;
             PL(@"[s] 开始一次性候选扫描（基线 %lld）", gBase);
             dispatch_async(gScanQ, ^{ @try { scanCands(); } @catch (NSException *e) { } });
         }
-    } else if (!gScanned && !gCandBusy) {
+        return;
+    }
+    if (!gScanned && now - lastCand > 5.0) {
+        lastCand = now;
         gScanned = 1;
         PL(@"[s] 开始一次性候选扫描（基线 %lld）", gBase);
         dispatch_async(gScanQ, ^{ @try { scanCands(); } @catch (NSException *e) { } });
     }
-    gScanBusy = 0;
-    if (gScanRounds >= 300) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [gLocTimer invalidate]; gLocTimer = nil; });
-        PL(@"[s] 停止（300 轮）");
-    }
 }
-
 
 __attribute__((constructor)) static void pad_probe_init(void) {
     @autoreleasepool {
@@ -836,7 +839,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v26 映射+倍率) ========");
+        PL(@"======== pad_probe 启动 (v27 映射+倍率) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
