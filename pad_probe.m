@@ -591,6 +591,86 @@ static int64_t readI64(uintptr_t a) {
     return v;
 }
 
+// ---- 0) 结构锚点：用那张计数表里稳定的 5 个数字作为指针 ----
+// 布局（来自 cand_dump）：[141][50][23981][3][1995][0][计数][0][0][0][4][18]
+// 计数 = 23981 那个 u64 的地址 + 0x20
+static int64_t gAnchorCnt = 0;
+
+static int64_t rd64(uintptr_t a) {
+    int64_t v = 0; uint64_t got = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)a, 8,
+                               (uint64_t)(uintptr_t)&v, &got) != KERN_SUCCESS || got < 8) return INT64_MIN;
+    return v;
+}
+
+static int scanAnchor(void) {
+    if (!gScanBuf) gScanBuf = (uint8_t *)malloc(kChunk);
+    if (!gScanBuf) return 0;
+    const int64_t k23981 = 23981, k50 = 50, k3 = 3;
+    vm_address_t addr = 0;
+    size_t scanned = 0;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    int hits = 0;
+    while (scanned < (3500u << 20)) {
+        if (CFAbsoluteTimeGetCurrent() - t0 > 30.0) break;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &cnt, &obj);
+        if (kr != KERN_SUCCESS) break;
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        vm_address_t base = addr; vm_size_t rsize = size; addr += size;
+        if (!(info.protection & VM_PROT_WRITE) || rsize <= 4096) continue;
+        size_t off = 0;
+        while (off < rsize) {
+            size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
+            uint64_t got64 = 0;
+            kr = mach_vm_read_overwrite(mach_task_self(), (uint64_t)(base + off), (uint64_t)want,
+                                        (uint64_t)(uintptr_t)gScanBuf, &got64);
+            if (kr != KERN_SUCCESS || got64 == 0) { off += want; continue; }
+            size_t got = (size_t)got64;
+            scanned += got;
+            uintptr_t ra = (uintptr_t)(base + off);
+            size_t i = 0;
+            if (ra & 7) i = (size_t)(8 - (ra & 7));
+            for (; i + 8 <= got; i += 8) {
+                int64_t w = *(int64_t *)(gScanBuf + i);
+                if (w != k23981) continue;
+                hits++;
+                uintptr_t a = ra + i;               // 23981 所在地址
+                int64_t p8 = rd64(a - 8), p16 = rd64(a - 16);
+                int64_t n8 = rd64(a + 8), n16 = rd64(a + 16);
+                int64_t ctr = rd64(a + 0x20);       // 计数
+                int score = 0;
+                if (p8 == k50) score++;
+                if (n8 == k3) score++;
+                if (p16 == 141) score++;
+                if (n16 == 1995) score++;
+                PL(@"[a] 锚点命中 %p 邻值=%lld,%lld,23981,%lld,%lld 计数=%lld 匹配%d",
+                   (void *)a, p16, p8, n8, n16, ctr, score);
+                if (score >= 2 && ctr > 0 && ctr < 100000) {
+                    gLockAddr = a + 0x20;
+                    gLockVal = ctr;
+                    gAnchorCnt = ctr;
+                    gLocked = 1;
+                    PL(@"[A] 结构锚点锁定 0x%lx = %lld（匹配%d）", (unsigned long)gLockAddr, ctr, score);
+                    uint8_t b[160]; uint64_t g2 = 0;
+                    if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)(a - 32), 160,
+                                               (uint64_t)(uintptr_t)b, &g2) == KERN_SUCCESS && g2 == 160) {
+                        logHex("ANCHOR", a, b);
+                    }
+                    return 1;
+                }
+            }
+            off += got;
+        }
+    }
+    PL(@"[a] 锚点扫描完成：23981 命中 %d 次，未通过校验（扫 %dMB）", hits, (int)(scanned >> 20));
+    return 0;
+}
+
 // ---- 1) 静态副本 → 当前值 ----
 static void scanStatic(int fullMode) {
     if (!gScanBuf) gScanBuf = (uint8_t *)malloc(kChunk);
@@ -732,6 +812,8 @@ static uintptr_t gLockAddr = 0;
 static int64_t   gLockVal = 0;
 static int       gLocked = 0;
 static int       gScanned = 0;
+static int       gAnchorDone = 0;
+static int       gAnchorTries = 0;
 static int64_t   gBaseFound = 0;
 static int64_t   gBoost = 0;      // 因为倍率额外加了多少
 
@@ -816,8 +898,22 @@ static void watchTick(void) {
 // ---- 4) 调度：每 20 秒做一次"整轮全量扫描"，找到基线后就只扫一次候选 ----
 static void locateTick(void) {
     static double lastStatic = 0;
+    static double lastAnchor = 0;
     static double lastCand = 0;
     double now = CFAbsoluteTimeGetCurrent();
+    if (gLocked) return;
+    if (!gAnchorDone && now - lastAnchor > 15.0) {
+        if (gScanBusy) return;
+        lastAnchor = now;
+        gScanBusy = 1;
+        int got = 0;
+        @try { got = scanAnchor(); } @catch (NSException *e) { PL(@"[a] 锚点异常: %@", e); }
+        gScanBusy = 0;
+        gAnchorTries++;
+        if (got) { gAnchorDone = 1; return; }
+        if (gAnchorTries >= 4) { gAnchorDone = 1; PL(@"[a] 锚点 4 次失败，改用静态副本路线"); }
+        return;
+    }
     if (gBase == INT64_MIN) {
         if (gScanBusy || now - lastStatic < 20.0) return;
         lastStatic = now;
@@ -851,7 +947,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v29 映射+倍率) ========");
+        PL(@"======== pad_probe 启动 (v30 映射+倍率) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
