@@ -561,12 +561,18 @@ static void collectHits(const uint8_t *buf, size_t got, uintptr_t base, const ch
     }
 }
 
-// ===== v22: 静态副本读当前值 + 全内存候选值监视 =====
-#define kMaxCand 6000
-static int64_t gCur = INT64_MIN;          // 当前 side 计数
-static uintptr_t gStaticValAddr = 0;
+// ===== v23: 只读侦测（绝不写内存）=====
+// 思路：静态副本给出当前值 V → 在可写内存里找"8字节对齐且形如 int32=V + 高4字节=0"的小整数槽
+//      → 每秒轮询，谁变成 V+1 且能稳定 20 秒，谁就是真计数
+#define kMaxCand 20000
+#define kMaxSus  32
+static int64_t gBase = INT64_MIN;
 static uintptr_t gCand[kMaxCand];
 static int gCandN = 0;
+static uintptr_t gSusAddr[kMaxSus];
+static double gSusT[kMaxSus];
+static int gSusDone[kMaxSus];
+static int gSusN = 0;
 static int gSelfLog = 0, gSelfBid = 0;
 static volatile int gCandBusy = 0;
 
@@ -577,12 +583,7 @@ static int64_t readI64(uintptr_t a) {
     return v;
 }
 
-static void writeI64(uintptr_t a, int64_t v) {
-    if (!addrWritable(a)) { PL(@"[x] 不可写 @%p", (void *)a); return; }
-    *(volatile int64_t *)a = v;
-}
-
-// ---- 1) 找静态副本，读出当前计数 ----
+// ---- 1) 静态副本 → 当前值 ----
 static void scanStatic(int fullMode) {
     if (!gScanBuf) gScanBuf = (uint8_t *)malloc(kChunk);
     if (!gScanBuf) return;
@@ -618,13 +619,11 @@ static void scanStatic(int fullMode) {
             uintptr_t rbase = (uintptr_t)(base + off);
             const uint8_t *h = findBytesN(gScanBuf, got, (const uint8_t *)needle, nl);
             if (h) {
-                uintptr_t endp = rbase + (uintptr_t)(h - gScanBuf) + nl - 1;   // 末字符
-                uintptr_t va = endp + 3;
+                uintptr_t va = rbase + (uintptr_t)(h - gScanBuf) + nl - 1 + 3;
                 int64_t v = readI64(va);
                 if (v != INT64_MIN && v >= 0 && v < 100000) {
-                    gStaticValAddr = va;
-                    if (gCur == INT64_MIN) gCur = v;
-                    PL(@"[s] 静态副本 计数=%lld 值@%p", v, (void *)va);
+                    gBase = v;
+                    PL(@"[s] 静态副本 基线=%lld 值@%p", v, (void *)va);
                     return;
                 }
             }
@@ -636,19 +635,17 @@ static void scanStatic(int fullMode) {
     PL(@"[s] 第%d轮 静态副本未命中（自检 log=%d bid=%d）", gScanRounds, gSelfLog, gSelfBid);
 }
 
-// ---- 2) 扫可写内存，收集所有等于当前计数的 8 字节位置 ----
+// ---- 2) 找对齐的小整数槽 == 基线 ----
 static void scanCands(void) {
-    if (gCur == INT64_MIN) return;
+    if (gBase == INT64_MIN) return;
     gCandBusy = 1;
     gCandN = 0;
-    uint8_t pat[8];
-    int64_t c = gCur;
-    memcpy(pat, &c, 8);
+    int32_t v32 = (int32_t)gBase;
     vm_address_t addr = 0;
     size_t scanned = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     while (scanned < (3500u << 20) && gCandN < kMaxCand) {
-        if (CFAbsoluteTimeGetCurrent() - t0 > 6.0) break;
+        if (CFAbsoluteTimeGetCurrent() - t0 > 8.0) break;
         vm_size_t size = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
@@ -668,81 +665,86 @@ static void scanCands(void) {
             if (kr != KERN_SUCCESS || got64 == 0) { off += want; continue; }
             size_t got = (size_t)got64;
             scanned += got;
-            const uint8_t *p = gScanBuf; size_t left = got;
-            while (left >= 8) {
-                const uint8_t *h = memmem(p, left, pat, 8);
-                if (!h) break;
-                uintptr_t a = (uintptr_t)(base + off) + (uintptr_t)(h - gScanBuf);
-                if (gCandN < kMaxCand) gCand[gCandN++] = a;
-                size_t used = (size_t)(h - p) + 8;
-                if (used > left) break;
-                p += used; left -= used;
+            uintptr_t ra = (uintptr_t)(base + off);
+            size_t i = 0;
+            if (ra & 7) i = (size_t)(8 - (ra & 7));           // 对齐到 8
+            for (; i + 8 <= got; i += 8) {
+                int32_t *w = (int32_t *)(gScanBuf + i);
+                if (w[0] == v32 && w[1] == 0) {
+                    if (gCandN < kMaxCand) gCand[gCandN++] = ra + i;
+                }
             }
             off += got;
         }
     }
-    PL(@"[s] 候选 %d 个（当前值 %lld，扫 %dMB）", gCandN, gCur, (int)(scanned >> 20));
+    PL(@"[s] 候选 %d 个（基线 %lld，扫 %dMB）", gCandN, gBase, (int)(scanned >> 20));
     gCandBusy = 0;
 }
 
-// ---- 3) 监视候选，谁变就是它 ----
+// ---- 3) 只读轮询：谁变 +1 且 20 秒稳定 ----
 static void watchTick(void) {
-    if (gCur == INT64_MIN || gCandN == 0) return;
+    if (gBase == INT64_MIN || gCandN == 0) return;
+    int64_t target = gBase + 1;
+    int changed = 0;
+    for (int i = 0; i < gCandN; i++) {
+        uintptr_t a = gCand[i];
+        if (!a) continue;
+        int64_t v = readI64(a);
+        if (v == INT64_MIN) { gCand[i] = 0; continue; }
+        if (v == gBase) continue;
+        if (v != target) { gCand[i] = 0; continue; }      // 别的值 → 无关槽，丢弃
+        changed++;
+        int idx = -1;
+        for (int k = 0; k < gSusN; k++) if (gSusAddr[k] == a) { idx = k; break; }
+        if (idx < 0 && gSusN < kMaxSus) {
+            idx = gSusN++;
+            gSusAddr[idx] = a; gSusT[idx] = CFAbsoluteTimeGetCurrent(); gSusDone[idx] = 0;
+            PL(@"[?] 出现 %lld @%p（开始计时 20 秒）", v, (void *)a);
+        } else if (idx >= 0 && !gSusDone[idx]) {
+            if (CFAbsoluteTimeGetCurrent() - gSusT[idx] >= 20.0) {
+                int64_t chk = readI64(a);
+                if (chk == target) {
+                    uint8_t b[128]; uint64_t got = 0;
+                    if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)(a - 64), 128,
+                                               (uint64_t)(uintptr_t)b, &got) == KERN_SUCCESS && got == 128) {
+                        logHex("STABLE", a, b);
+                    }
+                    PL(@"[V] 疑似真计数 @%p = %lld 稳定20秒 ✅", (void *)a, chk);
+                    gSusDone[idx] = 1;
+                } else if (chk == gBase) {
+                    gSusT[idx] = CFAbsoluteTimeGetCurrent();   // 回退，重新计时
+                } else {
+                    gSusDone[idx] = 1;                          // 又变了，不是它
+                    PL(@"[-] 不稳定，排除 @%p = %lld", (void *)a, chk);
+                }
+            }
+        }
+    }
     static int tickc = 0;
     tickc++;
-    for (int i = 0; i < gCandN; i++) {
-        int64_t v = readI64(gCand[i]);
-        if (v == INT64_MIN) continue;
-        if (v == gCur) continue;
-        int64_t d = v - gCur;
-        if (d < 1 || d > 8) { gCand[i] = 0; continue; }   // 内存被复用，丢弃
-        uint8_t b[96];
-        uint64_t got = 0;
-        uintptr_t bs = gCand[i] > 48 ? gCand[i] - 48 : gCand[i];
-        if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)bs, 96,
-                                   (uint64_t)(uintptr_t)b, &got) == KERN_SUCCESS && got == 96) {
-            logHex("cand", gCand[i], b);
-        }
-        PL(@"[!] 命中计数 @%p %lld -> %lld (%+lld)", (void *)gCand[i], gCur, v, d);
-        int64_t base = gCur, newv = v;
-        gCur = v;
-        if (gMult > 1) {
-            int64_t target = base + d * gMult;
-            writeI64(gCand[i], target);
-            int64_t chk = readI64(gCand[i]);
-            if (chk != target) { writeI64(gCand[i], target); chk = readI64(gCand[i]); }
-            PL(@"[m] 倍率 %lld → %lld (x%d) 读回=%lld %s", newv, target, gMult, chk,
-               chk == target ? "OK" : "失败!");
-            if (chk != INT64_MIN) gCur = chk;
-        }
-        // 值变了，重新收集候选（放到后台，避免阻塞）
-        dispatch_async(gScanQ, ^{ @try { scanCands(); } @catch (NSException *e) { PL(@"候选异常: %@", e); } });
-        break;
-    }
-    if (tickc % 40 == 0) PL(@"[s] 监视中 值=%lld 候选=%d x%d", gCur, gCandN, gMult);
+    if (tickc % 60 == 0) PL(@"[s] 轮询中 基线=%lld 候选=%d 疑似=%d", gBase, gCandN, gSusN);
 }
 
-// ---- 4) 调度 ----
+// ---- 4) 调度（只读，不写任何内存）----
 static void locateTick(void) {
     if (gScanBusy) return;
     gScanBusy = 1;
     @try { loadMult(); } @catch (NSException *e) { }
-    if (gCur == INT64_MIN) {
+    if (gBase == INT64_MIN) {
         @try { scanStatic(gScanRounds % 5 == 4); } @catch (NSException *e) { PL(@"[s] 静态扫描异常: %@", e); }
-        if (gCur != INT64_MIN && !gCandBusy) {
+        if (gBase != INT64_MIN && gCandN == 0 && !gCandBusy) {
             dispatch_async(gScanQ, ^{ @try { scanCands(); } @catch (NSException *e) { } });
         }
     } else if (gCandN == 0 && !gCandBusy) {
         dispatch_async(gScanQ, ^{ @try { scanCands(); } @catch (NSException *e) { } });
-    } else {
-        @try { loadMult(); } @catch (NSException *e) { }
     }
     gScanBusy = 0;
-    if (gScanRounds >= 240) {
+    if (gScanRounds >= 300) {
         dispatch_async(dispatch_get_main_queue(), ^{ [gLocTimer invalidate]; gLocTimer = nil; });
-        PL(@"[s] 停止扫描（240 轮）");
+        PL(@"[s] 停止（300 轮）");
     }
 }
+
 
 __attribute__((constructor)) static void pad_probe_init(void) {
     @autoreleasepool {
@@ -754,7 +756,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v22 映射+倍率(候选监视)) ========");
+        PL(@"======== pad_probe 启动 (v23 映射+只读侦测) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
