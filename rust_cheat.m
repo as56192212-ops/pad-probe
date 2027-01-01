@@ -1,4 +1,4 @@
-// rust_cheat.m (v5) —— 铁锈战争 iOS 金币悬浮窗
+// rust_cheat.m (v6) —— 铁锈战争 iOS 金币悬浮窗
 // v4 关键改动：
 //  1. 大段内存不再整段跳过，改成每 16MB 窗口限 400 个，保证超大的 Java 堆也能被覆盖
 //  2. 追踪不再只跑 4 轮就停，之后持续监测每个候选的数值变化
@@ -171,18 +171,13 @@ static void scanRange(int32_t lo, int32_t hi) {
 static void pollRound(void) {
     if (gN == 0) return;
     int before = gN, k = 0;
-    BOOL converge = (gRounds < 3);
+    BOOL converge = (gRounds < 6);
     for (int i = 0; i < gN; i++) {
         int32_t v = 0;
         if (!ReadVal(gC[i].a, gC[i].t, &v)) continue;
         int32_t d = v - gC[i].v;
         if (converge) {
-            if (d < 1 || d > 9000) continue;
-            if (gC[i].rounds > 0) {
-                int32_t tol = gC[i].d / 4;
-                if (tol < 2) tol = 2;
-                if (d - gC[i].d > tol || gC[i].d - d > tol) continue;
-            }
+            if (d < 1 || d > 500000) continue;     // 只要"一直在涨"，不卡涨幅
             gC[k] = gC[i];
             gC[k].v = v; gC[k].d = d; gC[k].rounds = (int8_t)(gC[i].rounds + 1);
             k++;
@@ -298,7 +293,7 @@ static RustCheat *gCtl = nil;
 
 - (void)startPolling {
     [self stopTrack];
-    gTrackTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
+    gTrackTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
         dispatch_async(dispatch_get_global_queue(0, 0), ^{
             pollRound(); sortCands();
             dispatch_async(dispatch_get_main_queue(), ^{ [self refresh]; });
@@ -407,7 +402,7 @@ static RustCheat *gCtl = nil;
     p.hidden = YES;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 10, 240, 22)];
-    title.text = @"铁锈战争 · 金币 v5";
+    title.text = @"铁锈战争 · 金币 v6";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:16];
     [p addSubview:title];
@@ -445,7 +440,7 @@ static RustCheat *gCtl = nil;
     [p addSubview:[self mkBtn:@"解除锁定" action:@selector(onUnlock) x:158 y:232 w:136]];
 
     UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 276, 278, 112)];
-    tip.text = @"v5 只找 double（金币就是 double 存的）：\n1) 填金币数 → ① 开始追踪（等 5 秒，候选通常只剩几个）\n2) 点「试写入 999999」看右上角金币变没变\n3) 没变点「还原·试下一个」，通常前两个就中";
+    tip.text = @"v6 只找 double，只要求「一直在涨」：\n1) 填金币数 → ① 开始追踪（等 12 秒，候选会一路筛到几个）\n2) 点「试写入 999999」看右上角金币变没变\n3) 没变点「还原·试下一个」，通常前两个就中";
     tip.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
     tip.font = [UIFont systemFontOfSize:11];
     tip.numberOfLines = 7;
@@ -493,7 +488,7 @@ __attribute__((constructor)) static void rust_cheat_init(void) {
             NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
             if (paths.count > 0) gLogPath = [paths[0] stringByAppendingPathComponent:@"rust_cheat.log"];
         } @catch (NSException *e) { }
-        LOG(@"======== rust_cheat v5 启动 ========");
+        LOG(@"======== rust_cheat v6 启动 ========");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try { attachAll(); } @catch (NSException *e) { LOG(@"挂载异常 %@", e); }
         });
