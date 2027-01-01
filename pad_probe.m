@@ -672,67 +672,107 @@ static void collectSites(void) {
        full ? "槽位满，未扫完" : (timedOut ? "超时截断，未扫完" : "覆盖完整"));
 }
 
-static void diffSites(void) {
-    if (gSiteN == 0 || !gSites) { PL(@"[D] 快照1 为空，无法差分"); return; }
-    NSString *dir = [gLogPath stringByDeletingLastPathComponent];
-    NSString *path = [dir stringByAppendingPathComponent:@"diff.bin"];
-    NSMutableData *out = [NSMutableData data];
-    int changes = 0, logged = 0, miss = 0;
+// ===== v32：实时监视（1.5s 扫完 186 万槽 → 3 秒一轮，按 4KB 页聚合任务结算）=====
+typedef struct { uintptr_t a; int32_t o; int32_t v; } v32chg;
+
+static int v32cmp(const void *x, const void *y) {
+    const v32chg *p = (const v32chg *)x, *q = (const v32chg *)y;
+    if (p->a < q->a) return -1;
+    if (p->a > q->a) return 1;
+    return 0;
+}
+
+static void hexPage(uintptr_t page) {
+    uint8_t buf[128]; uint64_t got = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)page, 128,
+                               (uint64_t)(uintptr_t)buf, &got) != KERN_SUCCESS || got < 128) return;
+    for (int r = 0; r < 128; r += 32) {
+        NSMutableString *ms = [NSMutableString string];
+        for (int c = 0; c < 32; c++) [ms appendFormat:@"%02x", buf[r + c]];
+        PL(@"[H] +%03x %@", r, ms);
+    }
+}
+
+static void watchPoll(int round) {
+    if (gSiteN == 0 || !gSites) return;
+    static v32chg *chg = NULL;
+    const int chgCap = 60000;
+    if (!chg) chg = (v32chg *)malloc(sizeof(v32chg) * chgCap);
+    if (!chg) { PL(@"[W] 变化表分配失败"); return; }
+    int cn = 0, miss = 0, ones = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     for (int i = 0; i < gSiteN; i++) {
         int64_t v64 = 0; uint64_t got = 0;
         if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)gSites[i], 8,
                                    (uint64_t)(uintptr_t)&v64, &got) != KERN_SUCCESS || got < 8) { miss++; continue; }
-        if ((v64 >> 32) != 0) continue;                        // 高 4 字节非 0 → 结构变了，跳过
+        if ((v64 >> 32) != 0) { gOldV[i] = -1; continue; }
         int32_t v = (int32_t)(v64 & 0xffffffffLL);
         int32_t o = gOldV[i];
-        if (v <= o) continue;
+        if (v == o) continue;
+        gOldV[i] = v;
+        if (o < 0) continue;
         int32_t d = v - o;
         if (d < 1 || d > 30) continue;
-        changes++;
-        uint8_t ctx[112]; uint64_t g2 = 0;
-        uintptr_t bs = gSites[i] > 48 ? gSites[i] - 48 : gSites[i];
-        if (mach_vm_read_overwrite(mach_task_self(), (uint64_t)bs, 112,
-                                   (uint64_t)(uintptr_t)ctx, &g2) != KERN_SUCCESS || g2 < 112) memset(ctx, 0, 112);
-        uint64_t a64 = (uint64_t)gSites[i];
-        [out appendBytes:&a64 length:8];
-        [out appendBytes:&o length:4];
-        [out appendBytes:&v length:4];
-        [out appendBytes:ctx length:112];
-        if (logged < 400) {
-            PL(@"[D] 0x%lx %d→%d (+%d)  #%d/%d", (unsigned long)gSites[i], o, v, d, i, gSiteN);
-            logged++;
-        }
+        if (o == 1 && v == 2) { ones++; continue; }          // 结构首次初始化，噪声
+        if (cn < chgCap) { chg[cn].a = gSites[i]; chg[cn].o = o; chg[cn].v = v; cn++; }
     }
-    [out writeToFile:path atomically:YES];
-    PL(@"[D] 差分完成：%d 个槽位上涨、%d 个读不到（用时 %.1fs），已写 diff.bin (%luB)",
-       changes, miss, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)out.length);
+    double cost = CFAbsoluteTimeGetCurrent() - t0;
+    if (cn == 0) {
+        PL(@"[W] 第%d轮 无变化（读不到%d 噪声%d 用时%.2fs）", round, miss, ones, cost);
+        return;
+    }
+    qsort(chg, cn, sizeof(v32chg), v32cmp);
+    int events = 0, lone = 0, loneShown = 0;
+    int i = 0;
+    while (i < cn) {
+        uintptr_t pg = chg[i].a >> 12;
+        int j = i;
+        while (j < cn && (chg[j].a >> 12) == pg) j++;
+        int num = j - i;
+        if (num >= 3) {
+            events++;
+            PL(@"[E] 第%d轮 ★页 0x%lx 同时变化 %d 项（扫描用时%.2fs）", round, (unsigned long)(pg << 12), num, cost);
+            for (int k = i; k < j && k < i + 16; k++)
+                PL(@"[E]      0x%lx  %d→%d (+%d)", (unsigned long)chg[k].a, chg[k].o, chg[k].v, chg[k].v - chg[k].o);
+            @try { hexPage(pg << 12); } @catch (NSException *e) { }
+        } else {
+            for (int k = i; k < j; k++) {
+                lone++;
+                if (loneShown < 10) {
+                    PL(@"[w]   0x%lx  %d→%d (+%d) 孤立", (unsigned long)chg[k].a, chg[k].o, chg[k].v, chg[k].v - chg[k].o);
+                    loneShown++;
+                }
+            }
+        }
+        i = j;
+    }
+    PL(@"[W] 第%d轮 变化%d项（事件页%d 孤立%d 禁1→2 %d 读不到%d 用时%.2fs）",
+       round, cn, events, lone, ones, miss, cost);
 }
 
 static void diffTick(void) {
-    if (gT2Done) return;
     double now = CFAbsoluteTimeGetCurrent();
     if (gDiffStart == 0) { gDiffStart = now; gNextTry = now + 55.0; }
-    if (gSiteN == 0) {                                  // 还没拿到第一遍
+    if (gSiteN == 0) {
         if (now < gNextTry || gCollecting) return;
         gCollecting = 1;
-        gNextTry = now + 20.0;                          // 失败 20 秒后重试
+        gNextTry = now + 20.0;
         collectSites();
         gCollecting = 0;
         if (gSiteN > 0) {
             gT1At = CFAbsoluteTimeGetCurrent();
-            PL(@"[D] 快照1 已落地，开始等第二遍（%.0f 秒后）", 140.0);
+            PL(@"[D] 快照1 落地 %d 槽，开始每 3 秒监视（做任务就行）", gSiteN);
         } else {
             PL(@"[D] 快照1 又是 0 槽，20 秒后重试");
         }
         return;
     }
-    if (gT1At > 0 && now - gT1At > 140.0) {
-        gT2Done = 1;
-        diffSites();
-    }
+    static int round = 0;
+    if (now - gT1At < 2.0) return;
+    gT1At = now;
+    round++;
+    watchPoll(round);
 }
-
 
 // ---- 0) 结构锚点：用那张计数表里稳定的 5 个数字作为指针 ----
 // 布局（来自 cand_dump）：[141][50][23981][3][1995][0][计数][0][0][0][4][18]
@@ -1088,10 +1128,10 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v31 映射+差分) ========");
+        PL(@"======== pad_probe 启动 (v32 事件监视) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
-        gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
+        gLocTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
             dispatch_async(gScanQ, ^{ @try { locateTick(); } @catch (NSException *e) { PL(@"定位异常: %@", e); } });
         }];
         gTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
