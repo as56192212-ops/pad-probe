@@ -1,6 +1,6 @@
-// rust_cheat.m (v8) —— 铁锈战争 iOS 金币悬浮窗
-// v8：两个输入框都加文字标签；全自动改窄下限(300)+候选上限提高，不再卡死；
-//     自动试写期间冻结候选池；死数据不再自动锁定；后台低优先级+可中断。
+// rust_cheat.m (v9) —— 铁锈战争 iOS 金币悬浮窗
+// v9：候选按“地址相差<=24字节”归簇，整簇一起写+整簇锁定（解决只写中影子槽、数值回弹、金币花不了）；
+//     判定改为“簇内任一槽守住目标值即算命中”；锁定每0.35秒刷整簇；锁定/命中时 dump 簇附近内存布局。
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <mach/mach.h>
@@ -26,11 +26,13 @@ typedef struct {
     int8_t    rounds;
     int32_t   orig;
     float     origf;
+    int8_t    tried;
 } Cand;
 
 static Cand  *gC = NULL;
 static int    gN = 0, gRounds = 0, gTry = 0;
 static int    gWatch = 0, gAuto = 0, gAutoTrial = 0;
+static int    gCluster[8]; static int gClN = 0; static int gTriedGroups = 0;
 static int    gAutoFallback = -1;
 static volatile int gScanCancel = 0, gScanning = 0;
 static int32_t gTyped = 0, gTarget = 999999;
@@ -107,7 +109,7 @@ static void scanRange(int32_t lo, int32_t hi) {
     if (!gBuf && !(gBuf = (char *)malloc(kChunk))) { LOG(@"内存不足"); return; }
     if (hi < lo) { int32_t t = lo; lo = hi; hi = t; }
     if (hi - lo < 200) hi = lo + 200;
-    gN = 0; gRounds = 0; gTry = 0; gWatch = 0; gAutoTrial = 0; gAutoFallback = -1;
+    gN = 0; gRounds = 0; gTry = 0; gWatch = 0; gAutoTrial = 0; gAutoFallback = -1; gClN = 0; gTriedGroups = 0;
     gScanCancel = 0; gScanning = 1;
     vm_address_t addr = 0;
     size_t scanned = 0;
@@ -153,7 +155,7 @@ static void scanRange(int32_t lo, int32_t hi) {
                 if (!(cd >= (double)lo && cd <= (double)hi)) continue;
                 int32_t iv = (int32_t)cd;
                 if ((double)iv != cd) continue;
-                gC[gN].a = ra + i; gC[gN].t = 2; gC[gN].v = iv; gC[gN].d = 0; gC[gN].drop = 0; gC[gN].rounds = 0;
+                gC[gN].a = ra + i; gC[gN].t = 2; gC[gN].v = iv; gC[gN].d = 0; gC[gN].drop = 0; gC[gN].rounds = 0; gC[gN].tried = 0; gC[gN].orig = 0; gC[gN].origf = 0;
                 gN++; winHit++;
             }
             off += gotn;
@@ -201,6 +203,59 @@ static int cmpCand(const void *pa, const void *pb) {
 
 static void sortCands(void) { if (gN > 1) qsort(gC, gN, sizeof(Cand), cmpCand); }
 
+// 把地址相差 <=24 字节的候选归成一组（同一个对象/数组里的兄弟字段）
+static void buildCluster(int seed) {
+    gClN = 0;
+    if (seed < 0 || seed >= gN) return;
+    uintptr_t base = gC[seed].a;
+    for (int j = 0; j < gN && gClN < 8; j++) {
+        uintptr_t a = gC[j].a;
+        uintptr_t d = (a > base) ? (a - base) : (base - a);
+        if (d <= 24) gCluster[gClN++] = j;
+    }
+    if (gClN == 0) { gCluster[0] = seed; gClN = 1; }
+}
+
+// 把整簇写成同一个目标值
+static void writeCluster(int32_t tv) {
+    for (int k = 0; k < gClN; k++) {
+        int j = gCluster[k];
+        WriteVal(gC[j].a, gC[j].t, tv);
+    }
+}
+
+// 整簇还原
+static void restoreCluster(void) {
+    for (int k = 0; k < gClN; k++) {
+        int j = gCluster[k];
+        WriteOrig(gC[j].a, gC[j].t, gC[j].orig, gC[j].origf);
+    }
+}
+
+// 记下整簇原值
+static void saveClusterOrig(void) {
+    for (int k = 0; k < gClN; k++) {
+        int j = gCluster[k];
+        int32_t iv = 0; float fv = 0;
+        if (ReadOrig(gC[j].a, gC[j].t, &iv, &fv)) { gC[j].orig = iv; gC[j].origf = fv; }
+    }
+}
+
+// 打印簇地址附近的内存布局，便于下次排查
+static void dumpCluster(void) {
+    if (gClN == 0) return;
+    uintptr_t base = gC[gCluster[0]].a & ~(uintptr_t)7;
+    NSMutableString *ms = [NSMutableString string];
+    for (int off = -32; off <= 32; off += 8) {
+        uintptr_t a = base + off;
+        double d = 0; int32_t i32 = 0; float f32 = 0; int64_t i64 = 0;
+        if (!ReadRaw(a, &d, 8)) continue;
+        memcpy(&i64, &d, 8); memcpy(&i32, &d, 4); memcpy(&f32, &d, 4);
+        [ms appendFormat:@"\n  %+d d=%.1f i32=%d f32=%.1f", off, d, i32, (double)f32];
+    }
+    LOG(@"簇布局 base=0x%lx 簇大小=%d%@", (unsigned long)base, gClN, ms);
+}
+
 static int CountDrops(void) {
     int n = 0;
     for (int i = 0; i < gN; i++) if (gC[i].drop > 0) n++;
@@ -209,20 +264,20 @@ static int CountDrops(void) {
 
 static BOOL TryOne(int idx, int32_t target, NSString **msg) {
     if (idx < 0 || idx >= gN) return NO;
-    int32_t iv = 0; float fv = 0;
-    if (!ReadOrig(gC[idx].a, gC[idx].t, &iv, &fv)) return NO;
-    gC[idx].orig = iv; gC[idx].origf = fv;
-    BOOL ok = WriteVal(gC[idx].a, gC[idx].t, target);
-    LOG(@"试写第%d名 0x%lx 原值%d → %d %@", idx + 1, (unsigned long)gC[idx].a, iv, target, ok ? @"OK" : @"FAIL");
-    if (msg) *msg = [NSString stringWithFormat:@"第%d名 @0x%lx 原值%d → %d",
-                     idx + 1, (unsigned long)gC[idx].a, iv, target];
-    return ok;
+    buildCluster(idx);
+    saveClusterOrig();
+    writeCluster(target);
+    LOG(@"试写簇 seed=第%d名 0x%lx 簇%d 目标%d", idx + 1, (unsigned long)gC[idx].a, gClN, target);
+    if (msg) *msg = [NSString stringWithFormat:@"第%d名 @0x%lx 簇%d → %d",
+                     idx + 1, (unsigned long)gC[idx].a, gClN, target];
+    return YES;
 }
 
 static void RestoreOne(int idx) {
     if (idx < 0 || idx >= gN) return;
-    WriteOrig(gC[idx].a, gC[idx].t, gC[idx].orig, gC[idx].origf);
-    LOG(@"还原第%d名 = %d", idx + 1, gC[idx].orig);
+    buildCluster(idx);
+    restoreCluster();
+    LOG(@"还原簇 seed=第%d名 簇%d", idx + 1, gClN);
 }
 
 static UIWindow *KeyWin(void) {
@@ -346,54 +401,59 @@ static RustCheat *gCtl = nil;
 }
 
 - (void)autoNext {
-    if (gTry >= gN || gTry >= 30) {
+    while (gTry < gN && gC[gTry].tried) gTry++;
+    if (gTry >= gN || gTriedGroups >= 30) {
         gAuto = 0;
-        if (gAutoFallback >= 0) {
-            gTry = gAutoFallback;
-            [self autoWriteOnce:gAutoFallback];
-        } else if (gN > 0) {
-            gTry = 0;
-            [self autoWriteOnce:0];
+        int pick = (gAutoFallback >= 0) ? gAutoFallback : 0;
+        if (gN > 0) {
+            gTry = pick;
+            [self autoWriteOnce:pick];
         } else {
             self.status.text = @"没筛出候选，先造采集器让金币涨起来";
         }
         return;
     }
-    int idx = gTry;
-    int32_t iv = 0; float fv = 0;
-    if (!ReadOrig(gC[idx].a, gC[idx].t, &iv, &fv)) { gTry++; [self autoNext]; return; }
-    gC[idx].orig = iv; gC[idx].origf = fv;
-    WriteVal(gC[idx].a, gC[idx].t, gTarget);
-    LOG(@"自动试写第%d/%d名 0x%lx 原值%d → %d", idx + 1, gN, (unsigned long)gC[idx].a, iv, gTarget);
-    self.status.text = [NSString stringWithFormat:@"自动试写第 %d/%d 个…", idx + 1, gN];
+    int seed = gTry;
+    buildCluster(seed);
+    for (int k = 0; k < gClN; k++) gC[gCluster[k]].tried = 1;
+    gTriedGroups++;
+    saveClusterOrig();
+    writeCluster(gTarget);
+    LOG(@"自动试写 第%d/%d个 簇%d seed=0x%lx 目标%d", gTriedGroups, gN, gClN, (unsigned long)gC[seed].a, gTarget);
+    self.status.text = [NSString stringWithFormat:@"自动试写第 %d 组（簇%d）…", gTriedGroups, gClN];
 
     __block int cnt = 0;
-    __block BOOL snapped = NO, grew = NO, same = YES;
+    __block BOOL grew = NO, hold = NO, allBack = YES, anyRevert = NO;
     if (gAutoTimer) [gAutoTimer invalidate];
     gAutoTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 repeats:YES block:^(NSTimer *t) {
-        int32_t now = 0;
-        if (ReadVal(gC[idx].a, gC[idx].t, &now)) {
-            if (now < (int32_t)(gTarget * 0.8)) snapped = YES;
-            if (now > gTarget) grew = YES;
-            if (now != gTarget) same = NO;
+        for (int k = 0; k < gClN; k++) {
+            int j = gCluster[k];
+            int32_t now = 0;
+            if (!ReadVal(gC[j].a, gC[j].t, &now)) continue;
+            if (now > gTarget) { grew = YES; hold = YES; }
+            else if (now >= (int32_t)(gTarget * 0.99)) { hold = YES; }
+            if (now > (int32_t)(gTarget * 0.5)) allBack = NO;
+            if (now < (int32_t)(gTarget * 0.5)) anyRevert = YES;
         }
         cnt++;
         if (cnt < 4) return;
         [t invalidate];
-        if (!snapped && grew) {
-            LOG(@"自动命中第%d名 0x%lx", idx + 1, (unsigned long)gC[idx].a);
-            gTry = idx;
+        // 命中判据：① 有槽涨过目标值；② 簇内既有槽回弹、又有槽守住（典型的“真值+影子值”成对结构）
+        if (grew || (hold && anyRevert)) {
+            LOG(@"自动命中 簇%d seed=0x%lx grew=%d hold=%d revert=%d", gClN, (unsigned long)gC[seed].a, grew, hold, anyRevert);
+            dumpCluster();
+            gTry = seed;
             gAuto = 0;
             [self onLock];
-        } else if (!snapped && same) {
-            LOG(@"自动第%d名 值没被改写（疑似死数据），记下", idx + 1);
-            if (gAutoFallback < 0) gAutoFallback = idx;
-            WriteOrig(gC[idx].a, gC[idx].t, gC[idx].orig, gC[idx].origf);
+        } else if (allBack) {
+            LOG(@"自动 簇%d 全部被改写回原值，换下一组", gClN);
+            restoreCluster();
             gTry++;
             [self autoNext];
         } else {
-            LOG(@"自动第%d名 被改写回 %d，放弃", idx + 1, gC[idx].v);
-            WriteOrig(gC[idx].a, gC[idx].t, gC[idx].orig, gC[idx].origf);
+            LOG(@"自动 簇%d 部分保留，先记下", gClN);
+            if (gAutoFallback < 0) gAutoFallback = seed;
+            restoreCluster();
             gTry++;
             [self autoNext];
         }
@@ -401,12 +461,11 @@ static RustCheat *gCtl = nil;
 }
 
 - (void)autoWriteOnce:(int)idx {
-    int32_t iv = 0; float fv = 0;
-    if (!ReadOrig(gC[idx].a, gC[idx].t, &iv, &fv)) { self.status.text = @"读取失败"; return; }
-    gC[idx].orig = iv; gC[idx].origf = fv;
-    WriteVal(gC[idx].a, gC[idx].t, gTarget);
-    LOG(@"兜底写一次第%d名 0x%lx 原值%d → %d", idx + 1, (unsigned long)gC[idx].a, iv, gTarget);
-    self.status.text = [NSString stringWithFormat:@"自动没抓住，先写了第%d名一次\n看金币变没变；没变按「还原·试下一个」", idx + 1];
+    buildCluster(idx);
+    saveClusterOrig();
+    writeCluster(gTarget);
+    LOG(@"兜底写一次 簇%d seed=0x%lx 目标%d", gClN, (unsigned long)gC[idx].a, gTarget);
+    self.status.text = [NSString stringWithFormat:@"自动没抓住，先写了第%d名(簇%d)一次\n看金币变没变；没变按「还原·试下一个」", idx + 1, gClN];
 }
 
 - (void)onStart {
@@ -474,13 +533,21 @@ static RustCheat *gCtl = nil;
     if (gN == 0) { self.status.text = @"还没有候选"; return; }
     int idx = MIN(gTry, gN - 1);
     int32_t tv = gTarget;
+    buildCluster(idx);
+    saveClusterOrig();
+    dumpCluster();
     if (gLockTimer) [gLockTimer invalidate];
     [self stopTrack];
-    gLockTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
-        WriteVal(gC[idx].a, gC[idx].t, tv);
+    int cl = gClN;
+    gLockTimer = [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(NSTimer *t) {
+        for (int k = 0; k < cl; k++) {
+            int j = gCluster[k];
+            WriteVal(gC[j].a, gC[j].t, tv);
+        }
     }];
-    self.status.text = [NSString stringWithFormat:@"已锁定第%d名 @0x%lx = %d", idx + 1, (unsigned long)gC[idx].a, tv];
-    LOG(@"锁定第%d名 0x%lx = %d", idx + 1, (unsigned long)gC[idx].a, tv);
+    self.status.text = [NSString stringWithFormat:@"已锁定第%d名(簇%d) @0x%lx = %d",
+                        idx + 1, cl, (unsigned long)gC[idx].a, tv];
+    LOG(@"锁定 簇%d seed=0x%lx = %d（每0.35秒写整簇）", cl, (unsigned long)gC[idx].a, tv);
 }
 
 - (void)onUnlock {
@@ -531,7 +598,7 @@ static RustCheat *gCtl = nil;
     p.hidden = YES;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 250, 22)];
-    title.text = @"铁锈战争 · 金币 v8";
+    title.text = @"铁锈战争 · 金币 v9";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:16];
     [p addSubview:title];
@@ -572,10 +639,10 @@ static RustCheat *gCtl = nil;
     [p addSubview:[self mkBtn:@"解除锁定" action:@selector(onUnlock) x:163 y:334 w:137]];
 
     UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 376, 286, 136)];
-    tip.text = @"⚡ 全自动：不填 ①，扫描 → 筛 6 轮“一直在涨”→ 自动试写判定 → 命中即锁定（约 20~40 秒）。\n想更快：先在 ① 填个大致金币数。\n手动：填 ① → 手动追踪 → 等 12 秒 → 试写入 → 锁定。";
+    tip.text = @"⚡ 全自动：不填 ①，扫描 → 筛 6 轮“一直在涨”→ 按簇试写判定 → 命中即锁整簇（约 20~40 秒）。\n想更快：先在 ① 填个大致金币数。\n锁定后仍买不了=锁到影子槽，按「还原·试下一个」换组。\n手动：填 ① → 手动追踪 → 等 12 秒 → 试写入 → 锁定。";
     tip.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
     tip.font = [UIFont systemFontOfSize:11];
-    tip.numberOfLines = 7;
+    tip.numberOfLines = 8;
     [p addSubview:tip];
 
     self.panel = p;
@@ -620,7 +687,7 @@ __attribute__((constructor)) static void rust_cheat_init(void) {
             NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
             if (paths.count > 0) gLogPath = [paths[0] stringByAppendingPathComponent:@"rust_cheat.log"];
         } @catch (NSException *e) { }
-        LOG(@"======== rust_cheat v8 启动 ========");
+        LOG(@"======== rust_cheat v9 启动 ========");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try { attachAll(); } @catch (NSException *e) { LOG(@"挂载异常 %@", e); }
         });
