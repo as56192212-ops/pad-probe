@@ -591,6 +591,10 @@ static int64_t readI64(uintptr_t a) {
     return v;
 }
 
+static uintptr_t gLockAddr = 0;
+static int64_t   gLockVal = 0;
+static int       gLocked = 0;
+
 // ---- 0) 结构锚点：用那张计数表里稳定的 5 个数字作为指针 ----
 // 布局（来自 cand_dump）：[141][50][23981][3][1995][0][计数][0][0][0][4][18]
 // 计数 = 23981 那个 u64 的地址 + 0x20
@@ -808,9 +812,6 @@ static uintptr_t gActAddr[kMaxSus];
 static double    gActT[kMaxSus];
 static int64_t   gActVal[kMaxSus];
 static int       gActN = 0;
-static uintptr_t gLockAddr = 0;
-static int64_t   gLockVal = 0;
-static int       gLocked = 0;
 static int       gScanned = 0;
 static int       gAnchorDone = 0;
 static int       gAnchorTries = 0;
