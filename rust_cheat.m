@@ -1,6 +1,6 @@
-// rust_cheat.m (v10) —— 铁锈战争 iOS 金币悬浮窗
-// v10：全自动不填①也不容易找错——试写顺序改为“成对簇优先、值小的优先”，
-//      单槽候选必弹条件收紧（写入后必须只是小步增长<=600，猛涨的判为计数器直接跳过）。
+// rust_cheat.m (v11) —— 铁锈战争 iOS 金币悬浮窗
+// v11：兄弟槽不再依赖“也进候选表”——直接读 ±24 字节里值相近的 double 当兄弟，整簇同写；
+//      这样即使真值那一半被游戏每帧刷新（候选表里只剩影子槽），两个槽也一起压住。
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <mach/mach.h>
@@ -33,6 +33,7 @@ static Cand  *gC = NULL;
 static int    gN = 0, gRounds = 0, gTry = 0;
 static int    gWatch = 0, gAuto = 0, gAutoTrial = 0;
 static int    gCluster[8]; static int gClN = 0; static int gTriedGroups = 0;
+static uintptr_t gSibA[16]; static int8_t gSibT[16]; static int32_t gSibOrig[16]; static int gSibN = 0;
 static int    gAutoFallback = -1;
 static volatile int gScanCancel = 0, gScanning = 0;
 static int32_t gTyped = 0, gTarget = 999999;
@@ -204,8 +205,37 @@ static int cmpCand(const void *pa, const void *pb) {
 static void sortCands(void) { if (gN > 1) qsort(gC, gN, sizeof(Cand), cmpCand); }
 
 // 把地址相差 <=24 字节的候选归成一组（同一个对象/数组里的兄弟字段）
+// 并且不管邻居有没有进候选表，都直接读 ±24 字节：值相近的 double 就当兄弟槽，一起写
+static void findSiblings(int seed) {
+    gSibN = 0;
+    if (seed < 0 || seed >= gN) return;
+    uintptr_t base = gC[seed].a;
+    double sv = (double)gC[seed].v;
+    if (sv < 300) sv = 300;
+    for (int off = -24; off <= 24; off += 8) {
+        if (off == 0) continue;
+        if (gSibN >= 16) break;
+        uintptr_t a = base + off;
+        if ((a & 7) != 0) continue;
+        double d = 0;
+        if (!ReadRaw(a, &d, 8)) continue;
+        if (d < 300.0 || d > 5.0e6) continue;
+        int32_t iv = (int32_t)d;
+        if ((double)iv != d) continue;
+        double diff = d - sv; if (diff < 0) diff = -diff;
+        double tol = sv * 0.35; if (tol < 500.0) tol = 500.0;
+        if (diff > tol) continue;
+        int dup = 0;
+        for (int k = 0; k < gClN; k++) if (gC[gCluster[k]].a == a) dup = 1;
+        for (int k = 0; k < gSibN; k++) if (gSibA[k] == a) dup = 1;
+        if (dup) continue;
+        gSibA[gSibN] = a; gSibT[gSibN] = 2; gSibOrig[gSibN] = iv; gSibN++;
+    }
+}
+
 static void buildCluster(int seed) {
     gClN = 0;
+    gSibN = 0;
     if (seed < 0 || seed >= gN) return;
     uintptr_t base = gC[seed].a;
     for (int j = 0; j < gN && gClN < 8; j++) {
@@ -214,6 +244,7 @@ static void buildCluster(int seed) {
         if (d <= 24) gCluster[gClN++] = j;
     }
     if (gClN == 0) { gCluster[0] = seed; gClN = 1; }
+    findSiblings(seed);
 }
 
 // 把整簇写成同一个目标值
@@ -222,6 +253,7 @@ static void writeCluster(int32_t tv) {
         int j = gCluster[k];
         WriteVal(gC[j].a, gC[j].t, tv);
     }
+    for (int k = 0; k < gSibN; k++) WriteVal(gSibA[k], gSibT[k], tv);
 }
 
 // 整簇还原
@@ -229,6 +261,10 @@ static void restoreCluster(void) {
     for (int k = 0; k < gClN; k++) {
         int j = gCluster[k];
         WriteOrig(gC[j].a, gC[j].t, gC[j].orig, gC[j].origf);
+    }
+    for (int k = 0; k < gSibN; k++) {
+        double dd = (double)gSibOrig[k];
+        WriteBytes(gSibA[k], &dd, 8);
     }
 }
 
@@ -238,6 +274,10 @@ static void saveClusterOrig(void) {
         int j = gCluster[k];
         int32_t iv = 0; float fv = 0;
         if (ReadOrig(gC[j].a, gC[j].t, &iv, &fv)) { gC[j].orig = iv; gC[j].origf = fv; }
+    }
+    for (int k = 0; k < gSibN; k++) {
+        double d = 0;
+        if (ReadRaw(gSibA[k], &d, 8)) gSibOrig[k] = (int32_t)d;
     }
 }
 
@@ -269,7 +309,7 @@ static int pickNextGroup(void) {
             int32_t v = gC[gCluster[k]].v;
             if (v < minv) minv = v;
         }
-        long score = (long)((gClN >= 2) ? 2 : 1) * 1000000000L - (long)minv;
+        long score = (long)(((gClN + gSibN) >= 2) ? 2 : 1) * 1000000000L - (long)minv;
         if (score > bestScore) { bestScore = score; best = i; }
     }
     return best;
@@ -423,10 +463,20 @@ static RustCheat *gCtl = nil;
     int seed = pickNextGroup();
     if (seed < 0 || gTriedGroups >= 30) {
         gAuto = 0;
-        int pick = (gAutoFallback >= 0) ? gAutoFallback : 0;
-        if (gN > 0) {
+        int pick = (gAutoFallback >= 0) ? gAutoFallback : -1;
+        if (pick < 0) {
+            int32_t bestv = 0x7fffffff;
+            for (int i = 0; i < gN; i++) {
+                if (gC[i].v > 200000 || gC[i].v < 300) continue;
+                if (gC[i].v < bestv) { bestv = gC[i].v; pick = i; }
+            }
+        }
+        if (pick >= 0 && gN > 0) {
             gTry = pick;
             [self autoWriteOnce:pick];
+        } else if (gN > 0) {
+            self.status.text = @"筛出来的都是计数器，没傻瓜金币\n在 ① 里填一下屏幕金币数再点⚡最稳";
+            return;
         } else {
             self.status.text = @"没筛出候选，先造采集器让金币涨起来";
         }
@@ -437,19 +487,21 @@ static RustCheat *gCtl = nil;
     gTriedGroups++;
     saveClusterOrig();
     writeCluster(gTarget);
-    LOG(@"自动试写 第%d个 簇%d seed=0x%lx 原值%d 增幅%d 目标%d", gTriedGroups, gClN,
+    LOG(@"自动试写 第%d个 候选簇%d+兄弟%d seed=0x%lx 原值%d 增幅%d 目标%d", gTriedGroups, gClN, gSibN,
         (unsigned long)gC[seed].a, gC[seed].v, gC[seed].d, gTarget);
-    self.status.text = [NSString stringWithFormat:@"自动试写第 %d 组（簇%d 值%d）…", gTriedGroups, gClN, gC[seed].v];
+    self.status.text = [NSString stringWithFormat:@"自动试写第 %d 组（候选%d+兄弟%d 值%d）…", gTriedGroups, gClN, gSibN, gC[seed].v];
 
     __block int cnt = 0;
     __block BOOL grew = NO, hold = NO, allBack = YES, anyRevert = NO;
     __block int32_t fin = 0;
     if (gAutoTimer) [gAutoTimer invalidate];
     gAutoTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 repeats:YES block:^(NSTimer *t) {
-        for (int k = 0; k < gClN; k++) {
-            int j = gCluster[k];
+        for (int k = 0; k < gClN + gSibN; k++) {
+            uintptr_t aa; int8_t tt;
+            if (k < gClN) { aa = gC[gCluster[k]].a; tt = gC[gCluster[k]].t; }
+            else { aa = gSibA[k - gClN]; tt = gSibT[k - gClN]; }
             int32_t now = 0;
-            if (!ReadVal(gC[j].a, gC[j].t, &now)) continue;
+            if (!ReadVal(aa, tt, &now)) continue;
             if (now > gTarget) { grew = YES; hold = YES; if (now > fin) fin = now; }
             else if (now >= (int32_t)(gTarget * 0.99)) { hold = YES; if (now > fin) fin = now; }
             if (now > (int32_t)(gTarget * 0.5)) allBack = NO;
@@ -458,10 +510,10 @@ static RustCheat *gCtl = nil;
         cnt++;
         if (cnt < 4) return;
         [t invalidate];
-        BOOL paired = (gClN >= 2);
+        BOOL paired = ((gClN + gSibN) >= 2);
         BOOL smallGain = (fin - gTarget) <= 600;
         if (paired && (grew || hold)) {
-            LOG(@"自动命中 成对簇%d seed=0x%lx grew=%d hold=%d revert=%d", gClN, (unsigned long)gC[seed].a, grew, hold, anyRevert);
+            LOG(@"自动命中 成对簇(候选%d+兄弟%d) seed=0x%lx grew=%d hold=%d revert=%d", gClN, gSibN, (unsigned long)gC[seed].a, grew, hold, anyRevert);
             dumpCluster();
             gTry = seed;
             gAuto = 0;
@@ -631,7 +683,7 @@ static RustCheat *gCtl = nil;
     p.hidden = YES;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 250, 22)];
-    title.text = @"铁锈战争 · 金币 v10";
+    title.text = @"铁锈战争 · 金币 v11";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:16];
     [p addSubview:title];
@@ -720,7 +772,7 @@ __attribute__((constructor)) static void rust_cheat_init(void) {
             NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
             if (paths.count > 0) gLogPath = [paths[0] stringByAppendingPathComponent:@"rust_cheat.log"];
         } @catch (NSException *e) { }
-        LOG(@"======== rust_cheat v10 启动 ========");
+        LOG(@"======== rust_cheat v11 启动 ========");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try { attachAll(); } @catch (NSException *e) { LOG(@"挂载异常 %@", e); }
         });
