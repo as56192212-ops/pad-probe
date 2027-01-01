@@ -1,5 +1,8 @@
-// rust_cheat.m (v3) —— 铁锈战争 iOS 金币悬浮窗
-// v3 改动：分段限额取样（避免候 Selected 被前几段吃满上限）＋只写单个候选（可还原）＋写入后自动回读校验
+// rust_cheat.m (v5) —— 铁锈战争 iOS 金币悬浮窗
+// v4 关键改动：
+//  1. 大段内存不再整段跳过，改成每 16MB 窗口限 400 个，保证超大的 Java 堆也能被覆盖
+//  2. 追踪不再只跑 4 轮就停，之后持续监测每个候选的数值变化
+//  3. 新增「监听下跌」：金币花掉时会「下跌」，把下跌的候选排到最前面（比"递增"更专一）
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <mach/mach.h>
@@ -12,20 +15,24 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t, mach_vm_address_t, mach_vm
 extern kern_return_t mach_vm_write(vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
 extern kern_return_t mach_vm_protect(vm_map_t, mach_vm_address_t, mach_vm_size_t, boolean_t, vm_prot_t);
 
-#define kGCAP   120000
-#define kPERREG 4000
+#define kGCAP    150000
+#define kPERWIN  400            // 每个 16MB 窗口最多取这么多个
+#define kWinSize (16u << 20)
+
 typedef struct {
     uintptr_t a;
     int8_t    t;       // 0=int32 1=float32 2=float64
     int32_t   v;       // 最近值
     int32_t   d;       // 最近增量
-    int8_t    rounds;  // 通过轮数
-    int32_t   orig;    // 试写前的原值（int32/float 统一用 float 存要转换）
+    int32_t   drop;    // 最近一次下跌幅度（正数）
+    int8_t    rounds;
+    int32_t   orig;
     float     origf;
 } Cand;
 
 static Cand  *gC = NULL;
 static int    gN = 0, gRounds = 0, gTry = 0;
+static int    gWatch = 0;
 static char  *gBuf = NULL;
 static const size_t kChunk = (8u << 20);
 static NSString *gLogPath = nil;
@@ -64,17 +71,15 @@ static BOOL ReadRaw(uintptr_t a, void *dst, size_t n) {
 }
 
 static BOOL ReadVal(uintptr_t a, int8_t t, int32_t *outv) {
-    if (t == 0) {
-        int32_t x = 0; if (!ReadRaw(a, &x, 4)) return NO; *outv = x; return YES;
-    } else if (t == 1) {
+    if (t == 0) { int32_t x = 0; if (!ReadRaw(a, &x, 4)) return NO; *outv = x; return YES; }
+    if (t == 1) {
         float f = 0; if (!ReadRaw(a, &f, 4)) return NO;
         if (f > 2.0e9f || f < -2.0e9f) return NO;
         *outv = (int32_t)f; return YES;
-    } else {
-        double dd = 0; if (!ReadRaw(a, &dd, 8)) return NO;
-        if (dd > 2.0e9 || dd < -2.0e9) return NO;
-        *outv = (int32_t)dd; return YES;
     }
+    double dd = 0; if (!ReadRaw(a, &dd, 8)) return NO;
+    if (dd > 2.0e9 || dd < -2.0e9) return NO;
+    *outv = (int32_t)dd; return YES;
 }
 
 static BOOL ReadOrig(uintptr_t a, int8_t t, int32_t *iv, float *fv) {
@@ -86,28 +91,28 @@ static BOOL ReadOrig(uintptr_t a, int8_t t, int32_t *iv, float *fv) {
 }
 
 static BOOL WriteVal(uintptr_t a, int8_t t, int32_t iv) {
-    if (t == 0) { return WriteBytes(a, &iv, 4); }
+    if (t == 0) return WriteBytes(a, &iv, 4);
     if (t == 1) { float f = (float)iv; return WriteBytes(a, &f, 4); }
     double dd = (double)iv; return WriteBytes(a, &dd, 8);
 }
 
 static BOOL WriteOrig(uintptr_t a, int8_t t, int32_t iv, float fv) {
-    if (t == 0) { return WriteBytes(a, &iv, 4); }
-    if (t == 1) { return WriteBytes(a, &fv, 4); }
+    if (t == 0) return WriteBytes(a, &iv, 4);
+    if (t == 1) return WriteBytes(a, &fv, 4);
     double dd = (double)fv; return WriteBytes(a, &dd, 8);
 }
 
-// 分段限额抓取：按段限额 + 记录每段 tag/命中数（便于定位候选到底住在哪块内存）
+// 抓取：每 16MB 窗口最多 kPERWIN 个，超大堆也能全范围覆盖到
 static void scanRange(int32_t lo, int32_t hi) {
     if (!gC) gC = (Cand *)malloc(sizeof(Cand) * kGCAP);
     if (!gBuf) gBuf = (char *)malloc(kChunk);
     if (!gC || !gBuf) { LOG(@"内存不足"); return; }
     if (hi < lo) { int32_t t = lo; lo = hi; hi = t; }
     if (hi - lo < 300) hi = lo + 300;
-    gN = 0; gRounds = 0; gTry = 0;
+    gN = 0; gRounds = 0; gTry = 0; gWatch = 0;
     vm_address_t addr = 0;
     size_t scanned = 0;
-    int regions = 0, maxPerReg = 0, logged = 0;
+    int regions = 0, logged = 0;
     while (1) {
         vm_size_t size = 0;
         vm_region_extended_info_data_t info;
@@ -121,13 +126,21 @@ static void scanRange(int32_t lo, int32_t hi) {
         vm_size_t rsize = size;
         uint32_t tag = info.user_tag;
         addr += size;
+        if (rsize >= (8u << 20) && logged < 30) {
+            LOG(@"  大段0x%lx %u MB tag=%u prot=%d", (unsigned long)base, (unsigned)(rsize >> 20),
+                (unsigned)tag, (int)info.protection);
+            logged++;
+        }
         if (!(info.protection & VM_PROT_WRITE) || rsize <= 4096) continue;
-        if (tag == 12) continue;          // VM_MEMORY_IOKIT：图形/音频缓冲，金币不会在这
-        if (rsize > (vm_size_t)(160u << 20)) continue;   // 超大段一般是缓冲区
+        if (tag == 12) continue;      // IOKIT：图形/音频缓冲
         regions++;
-        int regHit = 0;
+        int winHit = 0;
+        size_t winBase = 0;
         size_t off = 0;
-        while (off < rsize && gN < kGCAP && regHit < kPERREG) {
+        int abortRegion = 0;
+        while (off < rsize && gN < kGCAP && !abortRegion) {
+            if (off - winBase >= kWinSize) { winBase = off; winHit = 0; }
+            if (winHit >= kPERWIN) { off += kWinSize - (off - winBase); continue; }
             size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
             uint64_t got = 0;
             kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(base + off), (mach_vm_size_t)want,
@@ -138,74 +151,71 @@ static void scanRange(int32_t lo, int32_t hi) {
             uintptr_t ra = (uintptr_t)(base + off);
             size_t i = 0;
             if (ra & 3) i = (size_t)(4 - (ra & 3));
-            for (; i + 4 <= gotn && gN < kGCAP && regHit < kPERREG; i += 4) {
-                int32_t cv; memcpy(&cv, gBuf + i, 4);
-                if (cv >= lo && cv <= hi) {
-                    gC[gN].a = ra + i; gC[gN].t = 0; gC[gN].v = cv; gC[gN].d = 0; gC[gN].rounds = 0;
-                    gN++; regHit++; continue;
-                }
-                float cf; memcpy(&cf, gBuf + i, 4);
-                if (cf >= (float)lo && cf <= (float)hi) {
-                    int32_t iv = (int32_t)cf;
-                    if ((float)iv == cf) {
-                        gC[gN].a = ra + i; gC[gN].t = 1; gC[gN].v = iv; gC[gN].d = 0; gC[gN].rounds = 0;
-                        gN++; regHit++; continue;
-                    }
-                }
-                if (i + 8 <= gotn && ((ra + i) & 7) == 0) {
-                    double cd; memcpy(&cd, gBuf + i, 8);
-                    if (cd >= (double)lo && cd <= (double)hi) {
-                        int32_t iv = (int32_t)cd;
-                        if ((double)iv == cd) {
-                            gC[gN].a = ra + i; gC[gN].t = 2; gC[gN].v = iv; gC[gN].d = 0; gC[gN].rounds = 0;
-                            gN++; regHit++; continue;
-                        }
-                    }
-                }
+            for (; i + 8 <= gotn && gN < kGCAP; i += 4) {
+                if (winHit >= kPERWIN) break;
+                if (((ra + i) & 7) != 0) continue;          // double 必须 8 字节对齐
+                double cd; memcpy(&cd, gBuf + i, 8);
+                if (!(cd >= (double)lo && cd <= (double)hi)) continue;
+                int32_t iv = (int32_t)cd;
+                if ((double)iv != cd) continue;             // 只要整数值的 double
+                gC[gN].a = ra + i; gC[gN].t = 2; gC[gN].v = iv; gC[gN].d = 0; gC[gN].drop = 0; gC[gN].rounds = 0;
+                gN++; winHit++;
             }
             off += gotn;
         }
-        if (regHit > maxPerReg) maxPerReg = regHit;
-        if (regHit > 0 && logged < 24) {
-            LOG(@"  段0x%lx %u MB tag=%u 命中%d", (unsigned long)base, (unsigned)(rsize >> 20), (unsigned)tag, regHit);
-            logged++;
-        }
     }
-    LOG(@"抓取[%d,%d] 段%d 扫%dMB 候选%d 单段最多%d", lo, hi, regions, (int)(scanned >> 20), gN, maxPerReg);
+    LOG(@"抓取[%d,%d] 段%d 扫%dMB 候选%d", lo, hi, regions, (int)(scanned >> 20), gN);
 }
 
-static void trackRound(void) {
+// 轮询：前 3 轮用"稳定递增"收口；之后持续监测，发现"下跌"就标记
+static void pollRound(void) {
     if (gN == 0) return;
     int before = gN, k = 0;
+    BOOL converge = (gRounds < 3);
     for (int i = 0; i < gN; i++) {
         int32_t v = 0;
         if (!ReadVal(gC[i].a, gC[i].t, &v)) continue;
         int32_t d = v - gC[i].v;
-        if (d < 1 || d > 9000) continue;
-        if (gC[i].rounds > 0) {
-            int32_t tol = gC[i].d / 4;
-            if (tol < 2) tol = 2;
-            if (d - gC[i].d > tol || gC[i].d - d > tol) continue;
+        if (converge) {
+            if (d < 1 || d > 9000) continue;
+            if (gC[i].rounds > 0) {
+                int32_t tol = gC[i].d / 4;
+                if (tol < 2) tol = 2;
+                if (d - gC[i].d > tol || gC[i].d - d > tol) continue;
+            }
+            gC[k] = gC[i];
+            gC[k].v = v; gC[k].d = d; gC[k].rounds = (int8_t)(gC[i].rounds + 1);
+            k++;
+        } else {
+            gC[k] = gC[i];
+            gC[k].v = v; gC[k].d = d;
+            if (d <= -30) gC[k].drop = -d;
+            k++;
         }
-        gC[k] = gC[i];
-        gC[k].v = v; gC[k].d = d; gC[k].rounds = (int8_t)(gC[i].rounds + 1);
-        k++;
     }
     gN = k; gRounds++;
-    LOG(@"追踪第%d轮 %d→%d", gRounds, before, gN);
+    int drops = 0;
+    for (int i = 0; i < gN; i++) if (gC[i].drop > 0) drops++;
+    LOG(@"轮%d 收敛%@ %d→%d 下跌命中%d", gRounds, converge ? @"Y" : @"N", before, gN, drops);
 }
 
-// 排序：通过轮数多优先，其次离玩家输入的数近
 static int cmpCand(const void *pa, const void *pb) {
     const Cand *x = (const Cand *)pa, *y = (const Cand *)pb;
+    if (gWatch) {
+        if (x->drop != y->drop) return (int)y->drop - (int)x->drop;
+    }
     if (x->rounds != y->rounds) return (int)y->rounds - (int)x->rounds;
     int32_t ax = x->v > gTyped ? x->v - gTyped : gTyped - x->v;
     int32_t ay = y->v > gTyped ? y->v - gTyped : gTyped - y->v;
     return ax - ay;
 }
 
-static void sortCands(void) {
-    if (gN > 1) qsort(gC, gN, sizeof(Cand), cmpCand);
+static void sortCands(void) { if (gN > 1) qsort(gC, gN, sizeof(Cand), cmpCand); }
+
+static int CountDrops(void) {
+    int n = 0;
+    for (int i = 0; i < gN; i++) if (gC[i].drop > 0) n++;
+    return n;
 }
 
 static BOOL TryOne(int idx, int32_t target, NSString **msg) {
@@ -214,9 +224,10 @@ static BOOL TryOne(int idx, int32_t target, NSString **msg) {
     if (!ReadOrig(gC[idx].a, gC[idx].t, &iv, &fv)) return NO;
     gC[idx].orig = iv; gC[idx].origf = fv;
     BOOL ok = WriteVal(gC[idx].a, gC[idx].t, target);
-    LOG(@"试写第%d名 addr=0x%lx t=%d 原值=%d → %d %@", idx + 1, (unsigned long)gC[idx].a,
-        gC[idx].t, iv, target, ok ? @"成功" : @"失败");
-    if (msg) *msg = [NSString stringWithFormat:@"第%d名 @0x%lx 原值 %d → %d", idx + 1, (unsigned long)gC[idx].a, iv, target];
+    LOG(@"试写第%d名 addr=0x%lx t=%d 原值=%d drop=%d → %d %@", idx + 1, (unsigned long)gC[idx].a,
+        gC[idx].t, iv, gC[idx].drop, target, ok ? @"成功" : @"失败");
+    if (msg) *msg = [NSString stringWithFormat:@"第%d名 @0x%lx 原值%d 跌过%d → %d",
+                     idx + 1, (unsigned long)gC[idx].a, iv, gC[idx].drop, target];
     return ok;
 }
 
@@ -245,8 +256,9 @@ static UIWindow *KeyWin(void) {
 @property (nonatomic, strong) UITextField *field;
 @property (nonatomic, strong) UILabel *status;
 - (void)showPanel;
+- (void)buildPanel;
 - (void)onStart;
-- (void)onMore;
+- (void)onWatch;
 - (void)onTry;
 - (void)onNext;
 - (void)onLock;
@@ -269,27 +281,29 @@ static RustCheat *gCtl = nil;
 }
 
 - (void)refresh {
-    NSString *s = [NSString stringWithFormat:@"候选 %d · 已追 %d 轮 · 正在试第 %d 名", gN, gRounds, gTry + 1];
+    int drops = CountDrops();
+    int idx = (gN > 0) ? MIN(gTry, gN - 1) : 0;
+    NSMutableString *s = [NSMutableString stringWithFormat:@"候选 %d · 已轮 %d", gN, gRounds];
+    if (drops > 0) [s appendFormat:@" · 下跌命中 %d", drops];
     if (gN > 0) {
         int32_t v = 0;
-        if (ReadVal(gC[MIN(gTry, gN - 1)].a, gC[MIN(gTry, gN - 1)].t, &v))
-            s = [s stringByAppendingFormat:@"\n第 %d 名当前值 = %d", MIN(gTry, gN - 1) + 1, v];
+        if (ReadVal(gC[idx].a, gC[idx].t, &v))
+            [s appendFormat:@"\n第%d名 现值%d 跌幅%d", idx + 1, v, gC[idx].drop];
     }
+    if (gWatch && drops == 0) [s appendString:@"\n去造个东西花钱，等它跳"];
     self.status.text = s;
 }
 
 - (void)stopTrack { if (gTrackTimer) { [gTrackTimer invalidate]; gTrackTimer = nil; } }
 
-- (void)oneRound {
-    if (gN == 0) return;
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        trackRound();
-        sortCands();
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self refresh];
-            if (gRounds >= 4) [self stopTrack];
+- (void)startPolling {
+    [self stopTrack];
+    gTrackTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
+        dispatch_async(dispatch_get_global_queue(0, 0), ^{
+            pollRound(); sortCands();
+            dispatch_async(dispatch_get_main_queue(), ^{ [self refresh]; });
         });
-    });
+    }];
 }
 
 - (void)showPanel {
@@ -305,29 +319,30 @@ static RustCheat *gCtl = nil;
     [self.field resignFirstResponder];
     gBusy = YES;
     gTyped = v;
-    gN = 0; gRounds = 0; gTry = 0;
+    gN = 0; gRounds = 0; gTry = 0; gWatch = 0;
     self.status.text = @"抓取中…（1~3 秒）";
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        scanRange(v - 100, v + 8000);
+        scanRange(v - 200, v + 20000);
         sortCands();
         dispatch_async(dispatch_get_main_queue(), ^{
             gBusy = NO;
             [self refresh];
-            [self stopTrack];
-            gTrackTimer = [NSTimer scheduledTimerWithTimeInterval:1.6 repeats:YES block:^(NSTimer *t) {
-                [self oneRound];
-            }];
+            [self startPolling];
         });
     });
 }
 
-- (void)onMore { if (gN == 0) { self.status.text = @"还没有候选"; return; } [self oneRound]; }
+- (void)onWatch {
+    if (gN == 0) { self.status.text = @"先点「① 开始追踪」"; return; }
+    gWatch = 1; gTry = 0;
+    self.status.text = @"已开监听：回游戏造个便宜的东西花钱\n花完回来看「下跌命中」";
+    LOG(@"开启下跌监听 候选%d", gN);
+    if (!gTrackTimer) [self startPolling];
+}
 
 - (void)onTry {
     if (gN == 0) { self.status.text = @"还没有候选"; return; }
-    if (gN > 200) { self.status.text = [NSString stringWithFormat:@"候选 %d 太多，先「再追一轮」", gN]; return; }
     if (gTry >= gN) gTry = 0;
-    [self stopTrack];
     NSString *m = nil;
     BOOL ok = TryOne(gTry, 999999, &m);
     self.status.text = ok ? [NSString stringWithFormat:@"试写 %@\n看金币变没变", m] : @"写入失败";
@@ -338,10 +353,10 @@ static RustCheat *gCtl = nil;
             int32_t now = 0;
             NSString *tail = @"";
             if (ReadVal(gC[idx].a, gC[idx].t, &now)) {
-                if (now == 999999) tail = @"值还停在 999999（可能是死数据）";
-                else tail = [NSString stringWithFormat:@"已被游戏改写为 %d（活数据，可能是真金币）", now];
+                if (now == 999999) tail = @"值仍=999999（死数据）";
+                else tail = [NSString stringWithFormat:@"已被改写为%d（活数据）", now];
             }
-            self.status.text = [NSString stringWithFormat:@"%@\n%@\n看金币变没变", m, tail];
+            self.status.text = [NSString stringWithFormat:@"%@\n%@", m, tail];
         }];
     }
 }
@@ -350,7 +365,7 @@ static RustCheat *gCtl = nil;
     if (gN == 0) { self.status.text = @"还没有候选"; return; }
     if (gTry < gN) RestoreOne(gTry);
     gTry++;
-    if (gTry >= gN) { self.status.text = [NSString stringWithFormat:@"%d 个候选都试完了，重新抓一次", gN]; gTry = 0; return; }
+    if (gTry >= gN) { self.status.text = [NSString stringWithFormat:@"%d 个都试完了，重新抓", gN]; gTry = 0; return; }
     [self onTry];
 }
 
@@ -358,11 +373,10 @@ static RustCheat *gCtl = nil;
     if (gN == 0) { self.status.text = @"还没有候选"; return; }
     int idx = MIN(gTry, gN - 1);
     if (gLockTimer) [gLockTimer invalidate];
-    [self stopTrack];
     gLockTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
         WriteVal(gC[idx].a, gC[idx].t, 999999);
     }];
-    self.status.text = [NSString stringWithFormat:@"已锁定第 %d 名 @0x%lx\n每 0.5 秒刷新 999999", idx + 1, (unsigned long)gC[idx].a];
+    self.status.text = [NSString stringWithFormat:@"已锁定第%d名 @0x%lx", idx + 1, (unsigned long)gC[idx].a];
     LOG(@"锁定第%d名 0x%lx", idx + 1, (unsigned long)gC[idx].a);
 }
 
@@ -387,13 +401,13 @@ static RustCheat *gCtl = nil;
 }
 
 - (void)buildPanel {
-    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(12, 70, 306, 386)];
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(12, 66, 306, 402)];
     p.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.82];
     p.layer.cornerRadius = 14;
     p.hidden = YES;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 10, 240, 22)];
-    title.text = @"铁锈战争 · 金币修改器 v3";
+    title.text = @"铁锈战争 · 金币 v5";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:16];
     [p addSubview:title];
@@ -415,9 +429,9 @@ static RustCheat *gCtl = nil;
     [p addSubview:tf];
 
     [p addSubview:[self mkBtn:@"① 开始追踪" action:@selector(onStart) x:14 y:88 w:136]];
-    [p addSubview:[self mkBtn:@"再追一轮" action:@selector(onMore) x:158 y:88 w:136]];
+    [p addSubview:[self mkBtn:@"② 监听下跌" action:@selector(onWatch) x:158 y:88 w:136]];
 
-    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 128, 278, 62)];
+    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 128, 278, 58)];
     st.text = @"候选 0";
     st.textColor = [UIColor colorWithRed:0.62 green:1.0 blue:0.72 alpha:1.0];
     st.font = [UIFont systemFontOfSize:12];
@@ -425,16 +439,16 @@ static RustCheat *gCtl = nil;
     self.status = st;
     [p addSubview:st];
 
-    [p addSubview:[self mkBtn:@"试写入 999999" action:@selector(onTry) x:14 y:196 w:136]];
-    [p addSubview:[self mkBtn:@"还原·试下一个" action:@selector(onNext) x:158 y:196 w:136]];
-    [p addSubview:[self mkBtn:@"锁定 999999" action:@selector(onLock) x:14 y:238 w:136]];
-    [p addSubview:[self mkBtn:@"解除锁定" action:@selector(onUnlock) x:158 y:238 w:136]];
+    [p addSubview:[self mkBtn:@"试写入 999999" action:@selector(onTry) x:14 y:190 w:136]];
+    [p addSubview:[self mkBtn:@"还原·试下一个" action:@selector(onNext) x:158 y:190 w:136]];
+    [p addSubview:[self mkBtn:@"锁定 999999" action:@selector(onLock) x:14 y:232 w:136]];
+    [p addSubview:[self mkBtn:@"解除锁定" action:@selector(onUnlock) x:158 y:232 w:136]];
 
-    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 280, 278, 94)];
-    tip.text = @"金币一直在涨，所以只看「每秒稳定加同一个数」的槽位。\n用法：填一次数 → ① → 等它自动追 4 轮 → 点「试写入」，看右上角金币变没变；没变就点「还原·试下一个」。";
+    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 276, 278, 112)];
+    tip.text = @"v5 只找 double（金币就是 double 存的）：\n1) 填金币数 → ① 开始追踪（等 5 秒，候选通常只剩几个）\n2) 点「试写入 999999」看右上角金币变没变\n3) 没变点「还原·试下一个」，通常前两个就中";
     tip.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
     tip.font = [UIFont systemFontOfSize:11];
-    tip.numberOfLines = 6;
+    tip.numberOfLines = 7;
     [p addSubview:tip];
 
     self.panel = p;
@@ -479,7 +493,7 @@ __attribute__((constructor)) static void rust_cheat_init(void) {
             NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
             if (paths.count > 0) gLogPath = [paths[0] stringByAppendingPathComponent:@"rust_cheat.log"];
         } @catch (NSException *e) { }
-        LOG(@"======== rust_cheat v3 启动 ========");
+        LOG(@"======== rust_cheat v5 启动 ========");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try { attachAll(); } @catch (NSException *e) { LOG(@"挂载异常 %@", e); }
         });
