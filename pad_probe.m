@@ -571,6 +571,7 @@ static void collectHits(const uint8_t *buf, size_t got, uintptr_t base, const ch
 //      → 每秒轮询，谁变成 V+1 且能稳定 20 秒，谁就是真计数
 #define kMaxCand 20000
 #define kMaxSus  32
+#define kMaxUp   40      // 允许的最大增量（超过视为垃圾）
 static int64_t gBase = INT64_MIN;
 static uintptr_t gCand[kMaxCand];
 static int gCandN = 0;
@@ -682,7 +683,13 @@ static void scanCands(void) {
             off += got;
         }
     }
-    PL(@"[s] 候选 %d 个（基线 %lld，扫 %dMB）", gCandN, gBase, (int)(scanned >> 20));
+    int kept = 0;
+    for (int i = 0; i < gCandN; i++) {
+        int64_t v = readI64(gCand[i]);
+        if (v >= gBase && v <= gBase + kMaxUp) gCand[kept++] = gCand[i];
+    }
+    PL(@"[s] 候选 %d 个（校验后 %d，基线 %lld，扫 %dMB）", gCandN, kept, gBase, (int)(scanned >> 20));
+    gCandN = kept;
     gCandBusy = 0;
 }
 
@@ -722,6 +729,8 @@ static int       gActN = 0;
 static uintptr_t gLockAddr = 0;
 static int64_t   gLockVal = 0;
 static int       gLocked = 0;
+static int       gScanned = 0;
+static int64_t   gBaseFound = 0;
 static int64_t   gBoost = 0;      // 因为倍率额外加了多少
 
 static void watchTick(void) {
@@ -765,7 +774,7 @@ static void watchTick(void) {
         int64_t v = readI64(a);
         if (v == INT64_MIN) { gCand[i] = 0; continue; }
         if (v == gBase) continue;
-        if (v <= gBase) { gCand[i] = 0; continue; }          // 比基线还小 → 无关
+        if (v <= gBase || v > gBase + kMaxUp) { gCand[i] = 0; continue; }   // 越界 → 垃圾槽
         int idx = -1;
         for (int k = 0; k < gActN; k++) if (gActAddr[k] == a) { idx = k; break; }
         if (idx < 0 && gActN < kMaxSus) {
@@ -799,10 +808,14 @@ static void locateTick(void) {
     @try { loadMult(); } @catch (NSException *e) { }
     if (gBase == INT64_MIN) {
         @try { scanStatic(gScanRounds % 5 == 4); } @catch (NSException *e) { PL(@"[s] 静态扫描异常: %@", e); }
-        if (gBase != INT64_MIN && gCandN == 0 && !gCandBusy) {
+        if (gBase != INT64_MIN && !gScanned && !gCandBusy) {
+            gScanned = 1;
+            PL(@"[s] 开始一次性候选扫描（基线 %lld）", gBase);
             dispatch_async(gScanQ, ^{ @try { scanCands(); } @catch (NSException *e) { } });
         }
-    } else if (gCandN == 0 && !gCandBusy) {
+    } else if (!gScanned && !gCandBusy) {
+        gScanned = 1;
+        PL(@"[s] 开始一次性候选扫描（基线 %lld）", gBase);
         dispatch_async(gScanQ, ^{ @try { scanCands(); } @catch (NSException *e) { } });
     }
     gScanBusy = 0;
@@ -823,7 +836,7 @@ __attribute__((constructor)) static void pad_probe_init(void) {
             gMemDumpPath = [docs stringByAppendingPathComponent:@"mem_hits.bin"];
             gMultPath = [docs stringByAppendingPathComponent:@"progress_mult.txt"];
         } @catch (NSException *e) { }
-        PL(@"======== pad_probe 启动 (v25 映射+倍率) ========");
+        PL(@"======== pad_probe 启动 (v26 映射+倍率) ========");
         @try { installCryptoHooks(); } @catch (NSException *e) { PL(@"cc 重绑异常: %@", e); }
         gScanQ = dispatch_queue_create("pad.watch", DISPATCH_QUEUE_SERIAL);
         gLocTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:YES block:^(NSTimer *t) {
