@@ -1,5 +1,6 @@
-// rust_cheat.m (v7) —— 铁锈战争 iOS 金币悬浮窗
-// v7 新增：目标值可填 + 「⚡全自动」（不填金币也能自己找到并锁定）
+// rust_cheat.m (v8) —— 铁锈战争 iOS 金币悬浮窗
+// v8：两个输入框都加文字标签；全自动改窄下限(300)+候选上限提高，不再卡死；
+//     自动试写期间冻结候选池；死数据不再自动锁定；后台低优先级+可中断。
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <mach/mach.h>
@@ -12,8 +13,8 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t, mach_vm_address_t, mach_vm
 extern kern_return_t mach_vm_write(vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
 extern kern_return_t mach_vm_protect(vm_map_t, mach_vm_address_t, mach_vm_size_t, boolean_t, vm_prot_t);
 
-#define kGCAP    150000
-#define kPERWIN  800
+#define kGCAP    400000
+#define kPERWIN  2000
 #define kWinSize (16u << 20)
 
 typedef struct {
@@ -31,11 +32,11 @@ static Cand  *gC = NULL;
 static int    gN = 0, gRounds = 0, gTry = 0;
 static int    gWatch = 0, gAuto = 0, gAutoTrial = 0;
 static int    gAutoFallback = -1;
+static volatile int gScanCancel = 0, gScanning = 0;
 static int32_t gTyped = 0, gTarget = 999999;
-static char  *gBuf = NULL;
+static char  *gBuf = NULL, *gBuf2 = NULL;
 static const size_t kChunk = (8u << 20);
 static NSString *gLogPath = nil;
-static BOOL   gBusy = NO;
 static NSTimer *gTrackTimer = nil, *gLockTimer = nil, *gVerifyTimer = nil, *gAutoTimer = nil;
 
 static void LOG(NSString *fmt, ...) {
@@ -100,17 +101,19 @@ static BOOL WriteOrig(uintptr_t a, int8_t t, int32_t iv, float fv) {
     double dd = (double)fv; return WriteBytes(a, &dd, 8);
 }
 
+// 只找"整数值的 double"，值域 [lo, hi]
 static void scanRange(int32_t lo, int32_t hi) {
-    if (!gC) gC = (Cand *)malloc(sizeof(Cand) * kGCAP);
-    if (!gBuf) gBuf = (char *)malloc(kChunk);
-    if (!gC || !gBuf) { LOG(@"内存不足"); return; }
+    if (!gC && !(gC = (Cand *)malloc(sizeof(Cand) * kGCAP))) { LOG(@"内存不足"); return; }
+    if (!gBuf && !(gBuf = (char *)malloc(kChunk))) { LOG(@"内存不足"); return; }
     if (hi < lo) { int32_t t = lo; lo = hi; hi = t; }
-    if (hi - lo < 300) hi = lo + 300;
+    if (hi - lo < 200) hi = lo + 200;
     gN = 0; gRounds = 0; gTry = 0; gWatch = 0; gAutoTrial = 0; gAutoFallback = -1;
+    gScanCancel = 0; gScanning = 1;
     vm_address_t addr = 0;
     size_t scanned = 0;
     int regions = 0;
     while (1) {
+        if (gScanCancel) { LOG(@"扫描被取消"); break; }
         vm_size_t size = 0;
         vm_region_extended_info_data_t info;
         mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT;
@@ -130,6 +133,7 @@ static void scanRange(int32_t lo, int32_t hi) {
         size_t winBase = 0;
         size_t off = 0;
         while (off < rsize && gN < kGCAP) {
+            if (gScanCancel) break;
             if (off - winBase >= kWinSize) { winBase = off; winHit = 0; }
             if (winHit >= kPERWIN) { off += kWinSize - (off - winBase); continue; }
             size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
@@ -155,6 +159,7 @@ static void scanRange(int32_t lo, int32_t hi) {
             off += gotn;
         }
     }
+    gScanning = 0;
     LOG(@"抓取[%d,%d] 段%d 扫%dMB 候选%d", lo, hi, regions, (int)(scanned >> 20), gN);
 }
 
@@ -289,14 +294,18 @@ static RustCheat *gCtl = nil;
 - (void)startPolling {
     [self stopTrack];
     gTrackTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
-        dispatch_async(dispatch_get_global_queue(0, 0), ^{
-            pollRound(); sortCands();
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+            pollRound();
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self refresh];
                 if (gAuto && gRounds >= 6 && !gAutoTrial) {
                     gAutoTrial = 1;
+                    [self stopTrack];
+                    sortCands();
                     [self autoNext];
+                    return;
                 }
+                sortCands();
+                [self refresh];
             });
         });
     }];
@@ -308,22 +317,28 @@ static RustCheat *gCtl = nil;
     [self refresh];
 }
 
-// ===== 全自动：不填金币，直接找「一直在涨的 double」并自动试写+判定+锁定 =====
 - (void)onAuto {
-    if (gBusy) return;
+    if (gScanning) { self.status.text = @"上一个扫描还没结束，等一下"; return; }
     [self.field resignFirstResponder];
     [self.tfield resignFirstResponder];
+    [self stopTrack];
+    [self onUnlock];
     gTarget = [self targetValue];
-    gBusy = YES;
     gAuto = 1; gAutoTrial = 0; gAutoFallback = -1;
-    gTyped = 0;
+    int32_t typed = [self inputValue];
+    gTyped = (typed > 0) ? typed : 0;
     gN = 0; gRounds = 0; gTry = 0;
-    self.status.text = @"⚡全自动：抓取中（1~3 秒），之后自动筛 6 轮";
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        scanRange(0, 3000000);
-        sortCands();
+    int32_t lo = 300, hi = 3000000;
+    if (typed > 0) { lo = typed - 200; hi = typed + 20000; }
+    self.status.text = [NSString stringWithFormat:@"⚡全自动：抓取 %d~%d", lo, hi];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+        scanRange(lo, hi);
         dispatch_async(dispatch_get_main_queue(), ^{
-            gBusy = NO;
+            if (gN == 0) {
+                self.status.text = @"一个候选都没有：先造几个采集器让金币涨起来，再点⚡";
+                gAuto = 0;
+                return;
+            }
             [self refresh];
             [self startPolling];
         });
@@ -332,19 +347,15 @@ static RustCheat *gCtl = nil;
 
 - (void)autoNext {
     if (gTry >= gN || gTry >= 30) {
-        if (gAutoFallback >= 0) {
-            self.status.text = [NSString stringWithFormat:@"没有强信号，代入候选 %d 试试\n看金币变没变", gAutoFallback + 1];
-            gTry = gAutoFallback;
-            [self onLock];
-            return;
-        }
         gAuto = 0;
-        if (gN > 0) {
+        if (gAutoFallback >= 0) {
+            gTry = gAutoFallback;
+            [self autoWriteOnce:gAutoFallback];
+        } else if (gN > 0) {
             gTry = 0;
-            [self onTry];
-            self.status.text = @"自动没找到强信号，先把第1名写了一次\n看金币变没变，没变就按「还原·试下一个」";
+            [self autoWriteOnce:0];
         } else {
-            self.status.text = @"一个候选都没筛出来：先造几个采集器让金币在涨，再点⚡";
+            self.status.text = @"没筛出候选，先造采集器让金币涨起来";
         }
         return;
     }
@@ -375,7 +386,7 @@ static RustCheat *gCtl = nil;
             gAuto = 0;
             [self onLock];
         } else if (!snapped && same) {
-            LOG(@"自动第%d名 值没被改写（疑似死数据），先记下", idx + 1);
+            LOG(@"自动第%d名 值没被改写（疑似死数据），记下", idx + 1);
             if (gAutoFallback < 0) gAutoFallback = idx;
             WriteOrig(gC[idx].a, gC[idx].t, gC[idx].orig, gC[idx].origf);
             gTry++;
@@ -389,23 +400,31 @@ static RustCheat *gCtl = nil;
     }];
 }
 
+- (void)autoWriteOnce:(int)idx {
+    int32_t iv = 0; float fv = 0;
+    if (!ReadOrig(gC[idx].a, gC[idx].t, &iv, &fv)) { self.status.text = @"读取失败"; return; }
+    gC[idx].orig = iv; gC[idx].origf = fv;
+    WriteVal(gC[idx].a, gC[idx].t, gTarget);
+    LOG(@"兜底写一次第%d名 0x%lx 原值%d → %d", idx + 1, (unsigned long)gC[idx].a, iv, gTarget);
+    self.status.text = [NSString stringWithFormat:@"自动没抓住，先写了第%d名一次\n看金币变没变；没变按「还原·试下一个」", idx + 1];
+}
+
 - (void)onStart {
     int32_t v = [self inputValue];
-    if (v <= 0) { self.status.text = @"先填屏幕上的金币数（大致准确就行）"; return; }
-    if (gBusy) return;
+    if (v <= 0) { self.status.text = @"手动模式要先在第一个框填屏幕上的金币数"; return; }
+    if (gScanning) { self.status.text = @"上一个扫描还没结束，等一下"; return; }
     [self.field resignFirstResponder];
     [self.tfield resignFirstResponder];
-    gBusy = YES;
+    [self stopTrack];
+    [self onUnlock];
     gAuto = 0; gAutoTrial = 0;
     gTyped = v;
     gTarget = [self targetValue];
     gN = 0; gRounds = 0; gTry = 0; gWatch = 0;
     self.status.text = @"抓取中…";
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
         scanRange(v - 200, v + 20000);
-        sortCands();
         dispatch_async(dispatch_get_main_queue(), ^{
-            gBusy = NO;
             [self refresh];
             [self startPolling];
         });
@@ -468,7 +487,6 @@ static RustCheat *gCtl = nil;
     if (gLockTimer) { [gLockTimer invalidate]; gLockTimer = nil; }
     if (gVerifyTimer) { [gVerifyTimer invalidate]; gVerifyTimer = nil; }
     if (gAutoTimer) { [gAutoTimer invalidate]; gAutoTimer = nil; }
-    self.status.text = @"已解除锁定";
 }
 
 - (void)onClose { if (self.panel) self.panel.hidden = YES; [self.field resignFirstResponder]; [self.tfield resignFirstResponder]; }
@@ -485,6 +503,14 @@ static RustCheat *gCtl = nil;
     return b;
 }
 
+- (UILabel *)mkLabel:(NSString *)t y:(CGFloat)y {
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(15, y, 280, 15)];
+    l.text = t;
+    l.textColor = [UIColor colorWithRed:0.55 green:0.85 blue:0.95 alpha:1.0];
+    l.font = [UIFont boldSystemFontOfSize:11.5];
+    return l;
+}
+
 - (UITextField *)mkField:(CGRect)r placeholder:(NSString *)ph {
     UITextField *tf = [[UITextField alloc] initWithFrame:r];
     tf.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.93];
@@ -499,33 +525,40 @@ static RustCheat *gCtl = nil;
 }
 
 - (void)buildPanel {
-    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 312, 468)];
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 314, 520)];
     p.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.83];
     p.layer.cornerRadius = 14;
     p.hidden = YES;
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 240, 22)];
-    title.text = @"铁锈战争 · 金币 v7";
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 250, 22)];
+    title.text = @"铁锈战争 · 金币 v8";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:16];
     [p addSubview:title];
 
-    UIButton *close = [self mkBtn:@"✕" action:@selector(onClose) x:266 y:6 w:32];
-    close.frame = CGRectMake(266, 6, 32, 26);
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(268, 6, 36, 26);
+    [close setTitle:@"✕" forState:UIControlStateNormal];
+    [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    close.backgroundColor = [UIColor colorWithWhite:0.26 alpha:0.96];
+    close.layer.cornerRadius = 8;
+    [close addTarget:self action:@selector(onClose) forControlEvents:UIControlEventTouchUpInside];
     [p addSubview:close];
 
-    self.field = [self mkField:CGRectMake(14, 34, 284, 34) placeholder:@"手动用：屏幕上的金币数（全自动不用填）"];
+    [p addSubview:[self mkLabel:@"① 当前金币 —— 只在「手动追踪」时填（全自动不用填）" y:34]];
+    self.field = [self mkField:CGRectMake(14, 51, 286, 34) placeholder:@"例：8650"];
     [p addSubview:self.field];
 
-    self.tfield = [self mkField:CGRectMake(14, 72, 284, 34) placeholder:@"要写入的数值，默认 999999"];
+    [p addSubview:[self mkLabel:@"② 要写入的数值 —— 改金币目标（默认 999999）" y:92]];
+    self.tfield = [self mkField:CGRectMake(14, 109, 286, 34) placeholder:@"999999"];
     [p addSubview:self.tfield];
 
-    [p addSubview:[self mkBtn:@"⚡ 全自动（自动找到并锁定）" action:@selector(onAuto) x:14 y:114 w:284]];
+    [p addSubview:[self mkBtn:@"⚡ 全自动（不用填 ①，自动找+锁定）" action:@selector(onAuto) x:14 y:152 w:286]];
 
-    [p addSubview:[self mkBtn:@"① 手动追踪" action:@selector(onStart) x:14 y:154 w:136]];
-    [p addSubview:[self mkBtn:@"② 监听下跌" action:@selector(onWatch) x:162 y:154 w:136]];
+    [p addSubview:[self mkBtn:@"① 手动追踪" action:@selector(onStart) x:14 y:194 w:137]];
+    [p addSubview:[self mkBtn:@"② 监听下跌" action:@selector(onWatch) x:163 y:194 w:137]];
 
-    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 194, 284, 54)];
+    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 234, 286, 54)];
     st.text = @"候选 0";
     st.textColor = [UIColor colorWithRed:0.62 green:1.0 blue:0.72 alpha:1.0];
     st.font = [UIFont systemFontOfSize:12];
@@ -533,13 +566,13 @@ static RustCheat *gCtl = nil;
     self.status = st;
     [p addSubview:st];
 
-    [p addSubview:[self mkBtn:@"试写入" action:@selector(onTry) x:14 y:252 w:136]];
-    [p addSubview:[self mkBtn:@"还原·试下一个" action:@selector(onNext) x:162 y:252 w:136]];
-    [p addSubview:[self mkBtn:@"锁定" action:@selector(onLock) x:14 y:292 w:136]];
-    [p addSubview:[self mkBtn:@"解除锁定" action:@selector(onUnlock) x:162 y:292 w:136]];
+    [p addSubview:[self mkBtn:@"试写入" action:@selector(onTry) x:14 y:292 w:137]];
+    [p addSubview:[self mkBtn:@"还原·试下一个" action:@selector(onNext) x:163 y:292 w:137]];
+    [p addSubview:[self mkBtn:@"锁定" action:@selector(onLock) x:14 y:334 w:137]];
+    [p addSubview:[self mkBtn:@"解除锁定" action:@selector(onUnlock) x:163 y:334 w:137]];
 
-    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 334, 284, 124)];
-    tip.text = @"⚡ 全自动：不用填金币，直接扫描→筛 6 轮→自动试写判定→命中就锁定（约 20~30 秒）。\n手动：填金币数→①→等 12 秒→试写入→锁定。\n目标值想改大就填上面第二格。";
+    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 376, 286, 136)];
+    tip.text = @"⚡ 全自动：不填 ①，扫描 → 筛 6 轮“一直在涨”→ 自动试写判定 → 命中即锁定（约 20~40 秒）。\n想更快：先在 ① 填个大致金币数。\n手动：填 ① → 手动追踪 → 等 12 秒 → 试写入 → 锁定。";
     tip.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
     tip.font = [UIFont systemFontOfSize:11];
     tip.numberOfLines = 7;
@@ -587,7 +620,7 @@ __attribute__((constructor)) static void rust_cheat_init(void) {
             NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
             if (paths.count > 0) gLogPath = [paths[0] stringByAppendingPathComponent:@"rust_cheat.log"];
         } @catch (NSException *e) { }
-        LOG(@"======== rust_cheat v7 启动 ========");
+        LOG(@"======== rust_cheat v8 启动 ========");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try { attachAll(); } @catch (NSException *e) { LOG(@"挂载异常 %@", e); }
         });
