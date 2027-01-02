@@ -1,4 +1,5 @@
-// rust_cheat.m (v11) —— 铁锈战争 iOS 金币悬浮窗
+// rust_cheat.m (v12) —— 铁锈战争 iOS 金币悬浮窗 + 建造加速
+// v12：新增“建造加速”面板：扫 0~1 的 float、4 轮稳定增长收敛、锁定压 100% → 己方在建单位瞬间完成。
 // v11：兄弟槽不再依赖“也进候选表”——直接读 ±24 字节里值相近的 double 当兄弟，整簇同写；
 //      这样即使真值那一半被游戏每帧刷新（候选表里只剩影子槽），两个槽也一起压住。
 #import <UIKit/UIKit.h>
@@ -8,6 +9,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <stdarg.h>
+#include <unistd.h>
 
 extern kern_return_t mach_vm_read_overwrite(vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t, mach_vm_size_t *);
 extern kern_return_t mach_vm_write(vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
@@ -339,6 +341,94 @@ static void RestoreOne(int idx) {
     LOG(@"还原簇 seed=第%d名 簇%d", idx + 1, gClN);
 }
 
+// ================= 建造加速（只影响自己） =================
+// 思路：在建单位的“建造进度”是 0~1 的 float，随时间稳定增长。
+// 扫 0~1 的 float → 连续 4 轮“稳定增长”收敛 → 每 0.3 秒写 1.0 = 己方在建单位瞬间完成。
+#define kFCAP   60000
+#define kFPERWIN 400
+typedef struct { uintptr_t a; float v; } FCand;
+static FCand *gF = NULL;
+static int gFn = 0, gFRounds = 0;
+static volatile int gFCancel = 0;
+static NSTimer *gBTimer = nil;
+
+static void scanFloats(void) {
+    if (!gF && !(gF = (FCand *)malloc(sizeof(FCand) * kFCAP))) { LOG(@"建造：内存不足"); return; }
+    if (!gBuf && !(gBuf = (char *)malloc(kChunk))) { LOG(@"建造：内存不足"); return; }
+    gFn = 0; gFRounds = 1; gFCancel = 0;
+    vm_address_t addr = 0;
+    size_t scanned = 0;
+    while (1) {
+        if (gFCancel) break;
+        vm_size_t size = 0;
+        vm_region_extended_info_data_t info;
+        mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO,
+                                        (vm_region_info_t)&info, &cnt, &obj);
+        if (kr != KERN_SUCCESS) break;
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        vm_address_t base = addr;
+        vm_size_t rsize = size;
+        uint32_t tag = info.user_tag;
+        addr += size;
+        if (!(info.protection & VM_PROT_WRITE) || rsize <= 4096) continue;
+        if (tag == 12) continue;
+        size_t off = 0, winBase = 0;
+        int winHit = 0, hits = 0;
+        while (off < rsize && gFn < kFCAP) {
+            if (gFCancel) break;
+            if (off - winBase >= kWinSize) { winBase = off; winHit = 0; }
+            if (winHit >= kFPERWIN) { off += kWinSize - (off - winBase); continue; }
+            size_t want = (rsize - off) > kChunk ? kChunk : (size_t)(rsize - off);
+            uint64_t got = 0;
+            kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(base + off), (mach_vm_size_t)want,
+                                        (mach_vm_address_t)(uintptr_t)gBuf, (mach_vm_size_t *)&got);
+            if (kr != KERN_SUCCESS || got == 0) { off += want; continue; }
+            size_t gotn = (size_t)got;
+            scanned += gotn;
+            uintptr_t ra = (uintptr_t)(base + off);
+            size_t i = 0;
+            if (ra & 3) i = (size_t)(4 - (ra & 3));
+            for (; i + 4 <= gotn && gFn < kFCAP; i += 4) {
+                if (winHit >= kFPERWIN) break;
+                float f = 0; memcpy(&f, gBuf + i, 4);
+                if (!(f > 0.002f && f < 0.998f)) continue;
+                gF[gFn].a = ra + i; gF[gFn].v = f;
+                gFn++; winHit++; hits++;
+            }
+            off += gotn;
+        }
+    }
+    LOG(@"建造抓取：扫%dMB 候选%d（每窗命中上限已生效）", (int)(scanned >> 20), gFn);
+}
+
+// 再采样一轮：只留“稳定增长”的
+static void filterFloats(int round) {
+    int before = gFn, k = 0;
+    for (int i = 0; i < gFn; i++) {
+        float now = 0;
+        if (!ReadRaw(gF[i].a, &now, 4)) continue;
+        if (!(now > 0.002f && now < 0.998f)) continue;
+        float d = now - gF[i].v;
+        if (d < 0.002f || d > 0.45f) continue;
+        gF[k].a = gF[i].a; gF[k].v = now; k++;
+    }
+    gFn = k;
+    gFRounds = round;
+    LOG(@"建造轮%d 收敛 %d→%d", round, before, gFn);
+}
+
+static void writeFloatsOne(void) {
+    float one = 0.999f;
+    for (int i = 0; i < gFn; i++) {
+        float cur = 0;
+        if (!ReadRaw(gF[i].a, &cur, 4)) continue;
+        if (cur >= 0.99f) continue;
+        WriteBytes(gF[i].a, &one, 4);
+    }
+}
+
 static UIWindow *KeyWin(void) {
     UIApplication *app = [UIApplication sharedApplication];
     if (@available(iOS 13.0, *)) {
@@ -358,6 +448,15 @@ static UIWindow *KeyWin(void) {
 @property (nonatomic, strong) UITextField *field;
 @property (nonatomic, strong) UITextField *tfield;
 @property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) UIView *panel2;
+@property (nonatomic, strong) UILabel *status2;
+- (void)showPanel2;
+- (void)buildPanel2;
+- (void)onBuildScan;
+- (void)onBuildGo;
+- (void)onBuildStop;
+- (void)refreshBuild;
+- (void)hidePanel2;
 - (void)showPanel;
 - (void)buildPanel;
 - (void)onAuto;
@@ -641,6 +740,107 @@ static RustCheat *gCtl = nil;
     if (gAutoTimer) { [gAutoTimer invalidate]; gAutoTimer = nil; }
 }
 
+// ---------- 建造加速 ----------
+- (void)refreshBuild {
+    NSMutableString *t = [NSMutableString stringWithFormat:@"候选 %d · 已轮 %d", gFn, gFRounds];
+    if (gBTimer) [t appendString:@" · 秒建中"];
+    if (gFn > 0) [t appendFormat:@"\n例：0x%lx = %.3f", (unsigned long)gF[0].a, (double)gF[0].v];
+    self.status2.text = t;
+}
+
+- (void)showPanel2 {
+    if (!self.panel2) [self buildPanel2];
+    self.panel2.hidden = NO;
+    [self refreshBuild];
+}
+
+- (void)onBuildScan {
+    if (gFn > 0 && gFRounds >= 2) { [self onBuildGo]; return; }
+    self.status2.text = @"采样中：请在游戏里开始造点东西…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+        scanFloats();
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshBuild]; });
+        for (int r = 2; r <= 4; r++) {
+            usleep(1500000);
+            filterFloats(r);
+            dispatch_async(dispatch_get_main_queue(), ^{ [self refreshBuild]; });
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.status2.text = [NSString stringWithFormat:@"采样完成：候选 %d\n点「② 秒建」试试", gFn];
+        });
+    });
+}
+
+- (void)onBuildGo {
+    if (gFn == 0) { self.status2.text = @"先点「① 采样」（要先在游戏里开造）"; return; }
+    if (gFn > 200) {
+        self.status2.text = [NSString stringWithFormat:@"候选 %d 太多，容易误伤别的数值\n换个“只有自己在造”的时刻重采一次", gFn];
+        return;
+    }
+    if (gBTimer) [gBTimer invalidate];
+    gBTimer = [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *t) {
+        writeFloatsOne();
+    }];
+    self.status2.text = [NSString stringWithFormat:@"已开启秒建：压住 %d 个进度值\n回游戏建造看看", gFn];
+    LOG(@"建造秒建开启 候选%d", gFn);
+    [self refreshBuild];
+}
+
+- (void)onBuildStop {
+    if (gBTimer) { [gBTimer invalidate]; gBTimer = nil; }
+    gFCancel = 1;
+    self.status2.text = @"已停止建造加速";
+}
+
+- (void)buildPanel2 {
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 314, 336)];
+    p.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.88];
+    p.layer.cornerRadius = 14;
+    p.hidden = YES;
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 250, 22)];
+    title.text = @"建造加速（只影响自己）";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont boldSystemFontOfSize:15.5];
+    [p addSubview:title];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(268, 6, 36, 26);
+    [close setTitle:@"✕" forState:UIControlStateNormal];
+    [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    close.backgroundColor = [UIColor colorWithWhite:0.26 alpha:0.96];
+    close.layer.cornerRadius = 8;
+    [close addTarget:self action:@selector(onBuildStop) forControlEvents:UIControlEventTouchUpInside];
+    [close addTarget:self action:@selector(hidePanel2) forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:close];
+
+    UILabel *l1 = [self mkLabel:@"在游戏里先让 1~2 个工厂开始造东西，再点下面" y:32];
+    [p addSubview:l1];
+
+    [p addSubview:[self mkBtn:@"① 采样（扫 0~1 的进度值，约 8 秒）" action:@selector(onBuildScan) x:14 y:54 w:286]];
+    [p addSubview:[self mkBtn:@"② 秒建（把进度压到 100%）" action:@selector(onBuildGo) x:14 y:96 w:286]];
+    [p addSubview:[self mkBtn:@"停止加速" action:@selector(onBuildStop) x:14 y:138 w:286]];
+
+    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 180, 286, 52)];
+    st.text = @"候选 0";
+    st.textColor = [UIColor colorWithRed:0.62 green:1.0 blue:0.72 alpha:1.0];
+    st.font = [UIFont systemFontOfSize:12];
+    st.numberOfLines = 4;
+    self.status2 = st;
+    [p addSubview:st];
+
+    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 238, 286, 88)];
+    tip.text = @"原理：在建单位有 0~1 的建造进度，只在增长的那个就是它。\n命中的话：造东西会瞬间完成；AI 不受影响（只压自己这台设备里正在增长的进度）。\n如果没效果，重新采样一次（每个新单位进度地址可能不同）。";
+    tip.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    tip.font = [UIFont systemFontOfSize:11];
+    tip.numberOfLines = 6;
+    [p addSubview:tip];
+
+    self.panel2 = p;
+}
+
+- (void)hidePanel2 { if (self.panel2) self.panel2.hidden = YES; }
+
 - (void)onClose { if (self.panel) self.panel.hidden = YES; [self.field resignFirstResponder]; [self.tfield resignFirstResponder]; }
 
 - (UIButton *)mkBtn:(NSString *)title action:(SEL)sel x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w {
@@ -677,13 +877,13 @@ static RustCheat *gCtl = nil;
 }
 
 - (void)buildPanel {
-    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 314, 520)];
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 314, 560)];
     p.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.83];
     p.layer.cornerRadius = 14;
     p.hidden = YES;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 250, 22)];
-    title.text = @"铁锈战争 · 金币 v11";
+    title.text = @"铁锈战争 · 金币 v12";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:16];
     [p addSubview:title];
@@ -723,11 +923,13 @@ static RustCheat *gCtl = nil;
     [p addSubview:[self mkBtn:@"锁定" action:@selector(onLock) x:14 y:334 w:137]];
     [p addSubview:[self mkBtn:@"解除锁定" action:@selector(onUnlock) x:163 y:334 w:137]];
 
-    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 376, 286, 136)];
+    [p addSubview:[self mkBtn:@"🏗 建造加速（只影响自己）" action:@selector(showPanel2) x:14 y:376 w:286]];
+
+    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 418, 286, 130)];
     tip.text = @"⚡ 全自动：不填 ①，扫描 → 筛 6 轮“一直在涨”→ 按簇试写判定 → 命中即锁整簇（约 20~40 秒）。\n想更快：先在 ① 填个大致金币数。\n锁定后仍买不了=锁到影子槽，按「还原·试下一个」换组。\n手动：填 ① → 手动追踪 → 等 12 秒 → 试写入 → 锁定。";
     tip.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
     tip.font = [UIFont systemFontOfSize:11];
-    tip.numberOfLines = 8;
+    tip.numberOfLines = 7;
     [p addSubview:tip];
 
     self.panel = p;
@@ -763,6 +965,7 @@ static void attachAll(void) {
         LOG(@"悬浮按钮已挂载 %@", NSStringFromCGRect(w.bounds));
     }
     if (gCtl.panel && gCtl.panel.superview == nil) [w addSubview:gCtl.panel];
+    if (gCtl.panel2 && gCtl.panel2.superview == nil) [w addSubview:gCtl.panel2];
     if (gCtl.btn.superview == nil) [w addSubview:gCtl.btn];
 }
 
@@ -772,7 +975,7 @@ __attribute__((constructor)) static void rust_cheat_init(void) {
             NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
             if (paths.count > 0) gLogPath = [paths[0] stringByAppendingPathComponent:@"rust_cheat.log"];
         } @catch (NSException *e) { }
-        LOG(@"======== rust_cheat v11 启动 ========");
+        LOG(@"======== rust_cheat v12 启动 ========");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try { attachAll(); } @catch (NSException *e) { LOG(@"挂载异常 %@", e); }
         });
