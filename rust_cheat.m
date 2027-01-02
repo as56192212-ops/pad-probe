@@ -1,5 +1,6 @@
-// rust_cheat.m (v12) —— 铁锈战争 iOS 金币悬浮窗 + 建造加速
-// v12：新增“建造加速”面板：扫 0~1 的 float、4 轮稳定增长收敛、锁定压 100% → 己方在建单位瞬间完成。
+// rust_cheat.m (v13) —— 铁锈战争 iOS 金币 + 建造加速（同一个面板）
+// v13：建造加速的按钮直接并进主面板（v12 的二级面板在实机上没弹出来），
+//      金币/建造按钮分两段，一屏可见；建造仍是扫 0~1 float + 4 轮增长收敛 + 压 100%。
 // v11：兄弟槽不再依赖“也进候选表”——直接读 ±24 字节里值相近的 double 当兄弟，整簇同写；
 //      这样即使真值那一半被游戏每帧刷新（候选表里只剩影子槽），两个槽也一起压住。
 #import <UIKit/UIKit.h>
@@ -528,6 +529,7 @@ static RustCheat *gCtl = nil;
     if (!self.panel) [self buildPanel];
     self.panel.hidden = NO;
     [self refresh];
+    [self refreshBuild];
 }
 
 - (void)onAuto {
@@ -749,8 +751,6 @@ static RustCheat *gCtl = nil;
 }
 
 - (void)showPanel2 {
-    if (!self.panel2) [self buildPanel2];
-    self.panel2.hidden = NO;
     [self refreshBuild];
 }
 
@@ -877,13 +877,13 @@ static RustCheat *gCtl = nil;
 }
 
 - (void)buildPanel {
-    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 314, 560)];
-    p.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.83];
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 314, 664)];
+    p.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.86];
     p.layer.cornerRadius = 14;
     p.hidden = YES;
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 250, 22)];
-    title.text = @"铁锈战争 · 金币 v12";
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 240, 22)];
+    title.text = @"铁锈战争 · 金币 v13";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:16];
     [p addSubview:title];
@@ -897,39 +897,57 @@ static RustCheat *gCtl = nil;
     [close addTarget:self action:@selector(onClose) forControlEvents:UIControlEventTouchUpInside];
     [p addSubview:close];
 
-    [p addSubview:[self mkLabel:@"① 当前金币 —— 只在「手动追踪」时填（全自动不用填）" y:34]];
-    self.field = [self mkField:CGRectMake(14, 51, 286, 34) placeholder:@"例：8650"];
+    // ============ 金币 ============
+    [p addSubview:[self mkLabel:@"① 当前金币 —— 只在「手动追踪」时填（全自动不用填）" y:32]];
+    self.field = [self mkField:CGRectMake(14, 49, 286, 34) placeholder:@"例：8650"];
     [p addSubview:self.field];
 
-    [p addSubview:[self mkLabel:@"② 要写入的数值 —— 改金币目标（默认 999999）" y:92]];
-    self.tfield = [self mkField:CGRectMake(14, 109, 286, 34) placeholder:@"999999"];
+    [p addSubview:[self mkLabel:@"② 要写入的数值 —— 改金币目标（默认 999999）" y:90]];
+    self.tfield = [self mkField:CGRectMake(14, 107, 286, 34) placeholder:@"999999"];
     [p addSubview:self.tfield];
 
-    [p addSubview:[self mkBtn:@"⚡ 全自动（不用填 ①，自动找+锁定）" action:@selector(onAuto) x:14 y:152 w:286]];
+    [p addSubview:[self mkBtn:@"⚡ 全自动（不用填 ①，自动找+锁定）" action:@selector(onAuto) x:14 y:150 w:286]];
 
-    [p addSubview:[self mkBtn:@"① 手动追踪" action:@selector(onStart) x:14 y:194 w:137]];
-    [p addSubview:[self mkBtn:@"② 监听下跌" action:@selector(onWatch) x:163 y:194 w:137]];
+    [p addSubview:[self mkBtn:@"① 手动追踪" action:@selector(onStart) x:14 y:192 w:137]];
+    [p addSubview:[self mkBtn:@"② 监听下跌" action:@selector(onWatch) x:163 y:192 w:137]];
 
-    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 234, 286, 54)];
+    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 232, 286, 48)];
     st.text = @"候选 0";
     st.textColor = [UIColor colorWithRed:0.62 green:1.0 blue:0.72 alpha:1.0];
     st.font = [UIFont systemFontOfSize:12];
-    st.numberOfLines = 4;
+    st.numberOfLines = 3;
     self.status = st;
     [p addSubview:st];
 
-    [p addSubview:[self mkBtn:@"试写入" action:@selector(onTry) x:14 y:292 w:137]];
-    [p addSubview:[self mkBtn:@"还原·试下一个" action:@selector(onNext) x:163 y:292 w:137]];
-    [p addSubview:[self mkBtn:@"锁定" action:@selector(onLock) x:14 y:334 w:137]];
-    [p addSubview:[self mkBtn:@"解除锁定" action:@selector(onUnlock) x:163 y:334 w:137]];
+    [p addSubview:[self mkBtn:@"试写整簇" action:@selector(onTry) x:14 y:284 w:137]];
+    [p addSubview:[self mkBtn:@"还原·试下一个" action:@selector(onNext) x:163 y:284 w:137]];
+    [p addSubview:[self mkBtn:@"锁定" action:@selector(onLock) x:14 y:326 w:137]];
+    [p addSubview:[self mkBtn:@"解除锁定" action:@selector(onUnlock) x:163 y:326 w:137]];
 
-    [p addSubview:[self mkBtn:@"🏗 建造加速（只影响自己）" action:@selector(showPanel2) x:14 y:376 w:286]];
+    // ============ 建造加速（只影响自己） ============
+    UILabel *bTitle = [[UILabel alloc] initWithFrame:CGRectMake(14, 368, 286, 16)];
+    bTitle.text = @"🏗 建造加速 —— 只影响自己，不影响 AI";
+    bTitle.textColor = [UIColor colorWithRed:1.0 green:0.82 blue:0.45 alpha:1.0];
+    bTitle.font = [UIFont boldSystemFontOfSize:11.5];
+    [p addSubview:bTitle];
 
-    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 418, 286, 130)];
-    tip.text = @"⚡ 全自动：不填 ①，扫描 → 筛 6 轮“一直在涨”→ 按簇试写判定 → 命中即锁整簇（约 20~40 秒）。\n想更快：先在 ① 填个大致金币数。\n锁定后仍买不了=锁到影子槽，按「还原·试下一个」换组。\n手动：填 ① → 手动追踪 → 等 12 秒 → 试写入 → 锁定。";
+    [p addSubview:[self mkBtn:@"① 建造采样" action:@selector(onBuildScan) x:14 y:388 w:137]];
+    [p addSubview:[self mkBtn:@"② 秒建" action:@selector(onBuildGo) x:163 y:388 w:137]];
+    [p addSubview:[self mkBtn:@"停止建造加速" action:@selector(onBuildStop) x:14 y:430 w:286]];
+
+    UILabel *st2 = [[UILabel alloc] initWithFrame:CGRectMake(14, 470, 286, 44)];
+    st2.text = @"建造候选 0";
+    st2.textColor = [UIColor colorWithRed:0.85 green:0.85 blue:1.0 alpha:1.0];
+    st2.font = [UIFont systemFontOfSize:12];
+    st2.numberOfLines = 3;
+    self.status2 = st2;
+    [p addSubview:st2];
+
+    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(14, 518, 286, 138)];
+    tip.text = @"金币：不填 ① 直接点 ⚡，约 12 秒锁定。\n建造：先让 1~2 个工厂开造 → ① 建造采样（约 8 秒，候选会逐轮变小）→ ② 秒建 → 回游戏看是否瞬间造好。\n建造候选太多（>200）会拒绝启动，换个只有自己在造的时刻重采。";
     tip.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
     tip.font = [UIFont systemFontOfSize:11];
-    tip.numberOfLines = 7;
+    tip.numberOfLines = 8;
     [p addSubview:tip];
 
     self.panel = p;
@@ -975,7 +993,7 @@ __attribute__((constructor)) static void rust_cheat_init(void) {
             NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
             if (paths.count > 0) gLogPath = [paths[0] stringByAppendingPathComponent:@"rust_cheat.log"];
         } @catch (NSException *e) { }
-        LOG(@"======== rust_cheat v12 启动 ========");
+        LOG(@"======== rust_cheat v13 启动 ========");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try { attachAll(); } @catch (NSException *e) { LOG(@"挂载异常 %@", e); }
         });
