@@ -1,6 +1,6 @@
-// rust_cheat.m (v13) —— 铁锈战争 iOS 金币 + 建造加速（同一个面板）
-// v13：建造加速的按钮直接并进主面板（v12 的二级面板在实机上没弹出来），
-//      金币/建造按钮分两段，一屏可见；建造仍是扫 0~1 float + 4 轮增长收敛 + 压 100%。
+// rust_cheat.m (v14) —— 铁锈战争 iOS 金币 + 建造加速（同一个面板）
+// v14：建造扫描上限提到 30 万（v13 只扫了一半内存就被打满截断）；收敛只做 2 轮，
+//      保留几十个“稳定增长”的候选一起压 100%（不再只压 1 个，避免筛掉真进度）。
 // v11：兄弟槽不再依赖“也进候选表”——直接读 ±24 字节里值相近的 double 当兄弟，整簇同写；
 //      这样即使真值那一半被游戏每帧刷新（候选表里只剩影子槽），两个槽也一起压住。
 #import <UIKit/UIKit.h>
@@ -345,8 +345,8 @@ static void RestoreOne(int idx) {
 // ================= 建造加速（只影响自己） =================
 // 思路：在建单位的“建造进度”是 0~1 的 float，随时间稳定增长。
 // 扫 0~1 的 float → 连续 4 轮“稳定增长”收敛 → 每 0.3 秒写 1.0 = 己方在建单位瞬间完成。
-#define kFCAP   60000
-#define kFPERWIN 400
+#define kFCAP   300000
+#define kFPERWIN 2000
 typedef struct { uintptr_t a; float v; } FCand;
 static FCand *gF = NULL;
 static int gFn = 0, gFRounds = 0;
@@ -422,7 +422,8 @@ static void filterFloats(int round) {
 
 static void writeFloatsOne(void) {
     float one = 0.999f;
-    for (int i = 0; i < gFn; i++) {
+    int lim = (gFn > 400) ? 400 : gFn;
+    for (int i = 0; i < lim; i++) {
         float cur = 0;
         if (!ReadRaw(gF[i].a, &cur, 4)) continue;
         if (cur >= 0.99f) continue;
@@ -760,8 +761,8 @@ static RustCheat *gCtl = nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
         scanFloats();
         dispatch_async(dispatch_get_main_queue(), ^{ [self refreshBuild]; });
-        for (int r = 2; r <= 4; r++) {
-            usleep(1500000);
+        for (int r = 2; r <= 3; r++) {
+            usleep(1200000);
             filterFloats(r);
             dispatch_async(dispatch_get_main_queue(), ^{ [self refreshBuild]; });
         }
@@ -773,7 +774,7 @@ static RustCheat *gCtl = nil;
 
 - (void)onBuildGo {
     if (gFn == 0) { self.status2.text = @"先点「① 采样」（要先在游戏里开造）"; return; }
-    if (gFn > 200) {
+    if (gFn > 400) {
         self.status2.text = [NSString stringWithFormat:@"候选 %d 太多，容易误伤别的数值\n换个“只有自己在造”的时刻重采一次", gFn];
         return;
     }
@@ -883,7 +884,7 @@ static RustCheat *gCtl = nil;
     p.hidden = YES;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 240, 22)];
-    title.text = @"铁锈战争 · 金币 v13";
+    title.text = @"铁锈战争 · 金币 v14";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:16];
     [p addSubview:title];
@@ -993,7 +994,7 @@ __attribute__((constructor)) static void rust_cheat_init(void) {
             NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
             if (paths.count > 0) gLogPath = [paths[0] stringByAppendingPathComponent:@"rust_cheat.log"];
         } @catch (NSException *e) { }
-        LOG(@"======== rust_cheat v13 启动 ========");
+        LOG(@"======== rust_cheat v14 启动 ========");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             @try { attachAll(); } @catch (NSException *e) { LOG(@"挂载异常 %@", e); }
         });
